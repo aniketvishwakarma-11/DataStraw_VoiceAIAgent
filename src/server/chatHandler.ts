@@ -28,7 +28,7 @@ import type {
 // Lite models answer fast enough for a call. The second is tried only when the
 // first is busy, out of quota or slow. Both fit in the browser's 30s limit.
 const GEMINI_MODELS = [
-  { name: 'gemini-3.1-flash-lite', timeoutMs: 6_000 },
+  { name: 'gemini-3.1-flash-lite', timeoutMs: 3_000 },
   { name: 'gemini-3.5-flash-lite', timeoutMs: 12_000 },
 ] as const
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
