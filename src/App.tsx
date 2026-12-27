@@ -144,6 +144,7 @@ function App() {
     (record) => record.callId === selectedCallId,
   )
   const messageId = useRef(0)
+  const historyPanel = useRef<HTMLElement>(null)
   const transcriptEnd = useRef<HTMLDivElement>(null)
   const chatMessagesRef = useRef(chatMessages)
   const demoOrderStateRef = useRef(demoOrderState)
@@ -1044,156 +1045,224 @@ function App() {
         </section>
 
         <div className="workspace-grid">
-          <section className="panel conversation-panel" aria-labelledby="conversation-title">
-            <div className="panel-heading conversation-heading">
-              <div>
-                <p className="eyebrow">VOICE AND TEXT SESSION</p>
-                <h2 id="conversation-title">Conversation</h2>
-              </div>
-              <span className="connection-badge chat-connection-badge">
-                <span className="connection-dot" aria-hidden="true" />
-                {isCallActive ? 'Voice call active' : 'Text support'}
-              </span>
-            </div>
-
-            <div
-              className="chat-transcript"
-              role="log"
-              aria-label="Conversation with Aria"
-              aria-live="polite"
-              aria-relevant="additions text"
-              aria-busy={isSending}
-            >
-              {chatMessages.map((message) => (
-                <article
-                  className={`chat-message chat-message-${message.role}`}
-                  key={message.id}
-                >
-                  <span className="chat-message-speaker">
-                    {message.role === 'assistant' ? 'Aria' : 'You'}
-                  </span>
-                  <p>{message.text}</p>
-                  {message.responseTimeMs !== undefined ? (
-                    <small className="chat-response-delay">
-                      Response time: {(message.responseTimeMs / 1000).toFixed(2)}s
-                    </small>
-                  ) : null}
-                </article>
-              ))}
-              {isSending ? (
-                <p className="chat-pending" role="status">
-                  {isCallActive ? 'Thinking…' : 'Aria is responding…'}
-                </p>
-              ) : null}
-              {isCallActive && interimTranscript ? (
-                <p className="speech-interim" aria-live="off">
-                  Hearing: {interimTranscript}
-                </p>
-              ) : null}
-              <div ref={transcriptEnd} />
-            </div>
-
-            {chatError ? (
-              <p className="chat-error" role="alert">
-                {chatError}
-                <span className="chat-error-recovery">
-                  Your message is still in the composer. Edit it or send it again when ready.
+          <div className="main-column">
+            <section className="panel conversation-panel" aria-labelledby="conversation-title">
+              <div className="panel-heading conversation-heading">
+                <div>
+                  <p className="eyebrow">VOICE AND TEXT SESSION</p>
+                  <h2 id="conversation-title">Conversation</h2>
+                </div>
+                <span className="connection-badge chat-connection-badge">
+                  <span className="connection-dot" aria-hidden="true" />
+                  {isCallActive ? 'Voice call active' : 'Text support'}
                 </span>
-              </p>
-            ) : null}
-
-            {voiceError ? (
-              <p className="voice-error" role="alert">
-                {voiceError}
-              </p>
-            ) : null}
-
-            {handoffRecord ? (
-              <div className="handoff-notice" role="status">
-                <strong>Simulated handoff prepared</strong>
-                <dl className="handoff-context">
-                  <div>
-                    <dt>Customer</dt>
-                    <dd>{handoffRecord.customerName ?? 'Not provided'}</dd>
-                  </div>
-                  <div>
-                    <dt>Order</dt>
-                    <dd>{handoffRecord.orderId ?? 'Not provided'}</dd>
-                  </div>
-                  <div>
-                    <dt>Reason</dt>
-                    <dd>{handoffRecord.reason}</dd>
-                  </div>
-                </dl>
-                <p><strong>Summary:</strong> {handoffRecord.summary}</p>
-                <small>
-                  This demo does not connect a live person. In a live system,
-                  this context would be shared with a support teammate.
-                </small>
               </div>
-            ) : null}
 
-            <form
-              className="chat-composer"
-              onSubmit={handleChatSubmit}
-              aria-busy={isSending}
+              <div
+                className="chat-transcript"
+                role="log"
+                aria-label="Conversation with Aria"
+                aria-live="polite"
+                aria-relevant="additions text"
+                aria-busy={isSending}
+              >
+                {chatMessages.map((message) => (
+                  <article
+                    className={`chat-message chat-message-${message.role}`}
+                    key={message.id}
+                  >
+                    <span className="chat-message-speaker">
+                      {message.role === 'assistant' ? 'Aria' : 'You'}
+                    </span>
+                    <p>{message.text}</p>
+                    {message.responseTimeMs !== undefined ? (
+                      <small className="chat-response-delay">
+                        Response time: {(message.responseTimeMs / 1000).toFixed(2)}s
+                      </small>
+                    ) : null}
+                  </article>
+                ))}
+                {isSending ? (
+                  <p className="chat-pending" role="status">
+                    {isCallActive ? 'Thinking…' : 'Aria is responding…'}
+                  </p>
+                ) : null}
+                {isCallActive && interimTranscript ? (
+                  <p className="speech-interim" aria-live="off">
+                    Hearing: {interimTranscript}
+                  </p>
+                ) : null}
+                <div ref={transcriptEnd} />
+              </div>
+
+              {chatError ? (
+                <p className="chat-error" role="alert">
+                  {chatError}
+                  <span className="chat-error-recovery">
+                    Your message is still in the composer. Edit it or send it again when ready.
+                  </span>
+                </p>
+              ) : null}
+
+              {voiceError ? (
+                <p className="voice-error" role="alert">
+                  {voiceError}
+                </p>
+              ) : null}
+
+              {handoffRecord ? (
+                <div className="handoff-notice" role="status">
+                  <strong>Simulated handoff prepared</strong>
+                  <dl className="handoff-context">
+                    <div>
+                      <dt>Customer</dt>
+                      <dd>{handoffRecord.customerName ?? 'Not provided'}</dd>
+                    </div>
+                    <div>
+                      <dt>Order</dt>
+                      <dd>{handoffRecord.orderId ?? 'Not provided'}</dd>
+                    </div>
+                    <div>
+                      <dt>Reason</dt>
+                      <dd>{handoffRecord.reason}</dd>
+                    </div>
+                  </dl>
+                  <p><strong>Summary:</strong> {handoffRecord.summary}</p>
+                  <small>
+                    This demo does not connect a live person. In a live system,
+                    this context would be shared with a support teammate.
+                  </small>
+                </div>
+              ) : null}
+
+              <form
+                className="chat-composer"
+                onSubmit={handleChatSubmit}
+                aria-busy={isSending}
+              >
+                <label className="visually-hidden" htmlFor="chat-message">
+                  Message Aria
+                </label>
+                <textarea
+                  id="chat-message"
+                  maxLength={MAX_CHAT_MESSAGE_LENGTH}
+                  onChange={(event) => {
+                    setDraft(event.target.value)
+                    if (voiceStateRef.current === 'listening') {
+                      restartSilenceTimer()
+                    }
+                  }}
+                  placeholder="Write a message to Aria…"
+                  required
+                  rows={2}
+                  value={draft}
+                  disabled={isSending}
+                />
+                <div className="chat-composer-footer">
+                  <p>For order help, Aria may ask for your order ID and phone digits.</p>
+                  <button
+                    className="button button-primary"
+                    type="submit"
+                    disabled={isSending || draft.trim() === ''}
+                  >
+                    {isSending ? 'Sending…' : 'Send message'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="voice-call-controls">
+                <div className="voice-call-buttons">
+                  <button
+                    className="button button-primary"
+                    type="button"
+                    onClick={startVoiceCall}
+                    disabled={isCallActive || isSending}
+                  >
+                    <span className="button-indicator" aria-hidden="true" />
+                    Start call
+                  </button>
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    onClick={stopVoiceCall}
+                    disabled={!isCallActive}
+                  >
+                    End call
+                  </button>
+                </div>
+                <p className="voice-language-note">
+                  Voice input and output depend on browser support and microphone
+                  permission.
+                </p>
+              </div>
+            </section>
+
+            <section
+              className="panel sample-orders-panel"
+              aria-labelledby="sample-orders-title"
             >
-              <label className="visually-hidden" htmlFor="chat-message">
-                Message Aria
-              </label>
-              <textarea
-                id="chat-message"
-                maxLength={MAX_CHAT_MESSAGE_LENGTH}
-                onChange={(event) => {
-                  setDraft(event.target.value)
-                  if (voiceStateRef.current === 'listening') {
-                    restartSilenceTimer()
-                  }
-                }}
-                placeholder="Write a message to Aria…"
-                required
-                rows={2}
-                value={draft}
-                disabled={isSending}
-              />
-              <div className="chat-composer-footer">
-                <p>For order help, Aria may ask for your order ID and phone digits.</p>
+              <div className="sample-orders-heading">
+                <div>
+                  <p className="eyebrow">TEST HELPER</p>
+                  <h2 id="sample-orders-title">Sample orders</h2>
+                  <p className="sample-orders-description">
+                    Use these details to try order verification. Phone digits shown
+                    are the last four.
+                  </p>
+                </div>
                 <button
-                  className="button button-primary"
-                  type="submit"
-                  disabled={isSending || draft.trim() === ''}
+                  className="button button-secondary reset-button"
+                  type="button"
+                  onClick={handleResetDemoData}
                 >
-                  {isSending ? 'Sending…' : 'Send message'}
+                  Reset demo data
                 </button>
               </div>
-            </form>
 
-            <div className="voice-call-controls">
-              <div className="voice-call-buttons">
-                <button
-                  className="button button-primary"
-                  type="button"
-                  onClick={startVoiceCall}
-                  disabled={isCallActive || isSending}
-                >
-                  <span className="button-indicator" aria-hidden="true" />
-                  Start call
-                </button>
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  onClick={stopVoiceCall}
-                  disabled={!isCallActive}
-                >
-                  End call
-                </button>
+              {demoOrderState.error ? (
+                <p className="storage-error" role="alert">
+                  {demoOrderState.error.message}
+                </p>
+              ) : (
+                <p className="storage-note" role="status">
+                  Order status changes use this browser's storage. Use only the
+                  fictional sample data for this demo.
+                </p>
+              )}
+
+              <div className="order-table-scroll">
+                <table className="order-table">
+                  <caption className="visually-hidden">
+                    Aura Skincare sample orders and phone verification digits
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Order ID</th>
+                      <th scope="col">Customer</th>
+                      <th scope="col">Phone (last 4)</th>
+                      <th scope="col">Item</th>
+                      <th scope="col">Value</th>
+                      <th scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {demoOrderState.orders.map((order) => (
+                      <tr key={order.id}>
+                        <td className="order-id">{order.id}</td>
+                        <td>{order.customerName}</td>
+                        <td className="phone-digits">{order.phoneLastFour}</td>
+                        <td>{order.item}</td>
+                        <td>Rs. {order.valueRupees.toLocaleString('en-IN')}</td>
+                        <td>
+                          <span className="order-status">{order.status}</span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-              <p className="voice-language-note">
-                Voice input and output depend on browser support and microphone
-                permission.
-              </p>
-            </div>
-          </section>
+            </section>
+          </div>
 
           <aside className="side-column" aria-label="Support manager panels">
             <section
@@ -1273,7 +1342,12 @@ function App() {
                         className="dashboard-follow-up"
                         type="button"
                         key={record.callId}
-                        onClick={() => setSelectedCallId(record.callId)}
+                        onClick={() => {
+                          setSelectedCallId(record.callId)
+                          historyPanel.current?.scrollIntoView({
+                            behavior: 'smooth',
+                          })
+                        }}
                         aria-label={`Review ${record.customerIntent.replaceAll('_', ' ')} call ${record.callId}, ${record.resolutionStatus.replaceAll('_', ' ')}`}
                       >
                         <span className="dashboard-follow-up-heading">
@@ -1544,232 +1618,174 @@ function App() {
                 instructions go with the next message.
               </p>
             </section>
-
-            <section className="panel history-panel" aria-labelledby="history-title">
-              <div className="panel-heading">
-                <div>
-                  <p className="eyebrow">RECENT ACTIVITY</p>
-                  <h2 id="history-title">Call history</h2>
-                </div>
-                <span className="history-count">
-                  {callHistoryState.records.length}{' '}
-                  {callHistoryState.records.length === 1 ? 'call' : 'calls'}
-                </span>
-              </div>
-
-              <p className="history-storage-note">
-                {callHistoryState.error
-                  ? 'Call history storage needs attention.'
-                  : 'Completed calls are saved in this browser.'}{' '}
-                The newest {MAX_SAVED_CALLS} calls are kept.
-              </p>
-
-              {callHistoryState.error ? (
-                <p className="storage-error" role="alert">
-                  {callHistoryState.error.message}
-                </p>
-              ) : null}
-
-              {callHistoryState.records.length > 0 ? (
-                <div className="history-record-list" aria-label="Saved calls">
-                  {callHistoryState.records.map((record) => (
-                    <button
-                      className={`history-record${selectedCallId === record.callId ? ' history-record-selected' : ''}`}
-                      type="button"
-                      key={record.callId}
-                      aria-pressed={selectedCallId === record.callId}
-                      onClick={() => setSelectedCallId(record.callId)}
-                    >
-                      <span className="history-record-heading">
-                        <strong>
-                          {record.customerIntent.replaceAll('_', ' ')}
-                        </strong>
-                        <span>{record.resolutionStatus.replaceAll('_', ' ')}</span>
-                      </span>
-                      <small>{formatCallDate(record.startedAt)}</small>
-                      <span className="history-record-summary">
-                        {record.callSummary}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="history-empty">
-                  <span className="history-mark" aria-hidden="true">—</span>
-                  <p>
-                    Completed voice calls with a customer message will appear
-                    here.
-                  </p>
-                </div>
-              )}
-
-              {selectedCall ? (
-                <article className="history-detail">
-                  <div className="history-detail-heading">
-                    <div>
-                      <p className="eyebrow">SAVED CALL</p>
-                      <h3>{selectedCall.callId}</h3>
-                    </div>
-                    <button
-                      className="preview-button"
-                      type="button"
-                      onClick={() => setSelectedCallId(null)}
-                    >
-                      Close details
-                    </button>
-                  </div>
-
-                  <dl className="call-detail-grid">
-                    <div>
-                      <dt>Intent</dt>
-                      <dd>{selectedCall.customerIntent.replaceAll('_', ' ')}</dd>
-                    </div>
-                    <div>
-                      <dt>Order</dt>
-                      <dd>{selectedCall.orderId ?? 'Not recorded'}</dd>
-                    </div>
-                    <div>
-                      <dt>Customer verified</dt>
-                      <dd>{selectedCall.customerVerified ? 'Yes' : 'No'}</dd>
-                    </div>
-                    <div>
-                      <dt>Resolution</dt>
-                      <dd>{selectedCall.resolutionStatus.replaceAll('_', ' ')}</dd>
-                    </div>
-                    <div>
-                      <dt>Tools used</dt>
-                      <dd>{selectedCall.toolsUsed.join(', ') || 'None'}</dd>
-                    </div>
-                    <div>
-                      <dt>Human handoff</dt>
-                      <dd>
-                        {selectedCall.handedOffToHuman
-                          ? 'Simulated handoff prepared'
-                          : 'No'}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>Language</dt>
-                      <dd>{selectedCall.language}</dd>
-                    </div>
-                    <div>
-                      <dt>Customer sentiment</dt>
-                      <dd>{selectedCall.customerSentiment}</dd>
-                    </div>
-                    <div className="call-detail-wide">
-                      <dt>Voice settings</dt>
-                      <dd>
-                        {selectedCall.voiceSettings.speed.toFixed(1)}x ·{' '}
-                        {selectedCall.voiceSettings.tone} ·{' '}
-                        {selectedCall.voiceSettings.replyLength} ·{' '}
-                        {selectedCall.voiceSettings.language} ·{' '}
-                        {selectedCall.voiceSettings.voiceId || 'Browser default'}
-                      </dd>
-                    </div>
-                    <div className="call-detail-wide">
-                      <dt>Call summary</dt>
-                      <dd>{selectedCall.callSummary}</dd>
-                    </div>
-                    <div className="call-detail-wide">
-                      <dt>Started</dt>
-                      <dd>{formatCallDate(selectedCall.startedAt)}</dd>
-                    </div>
-                    {selectedCall.endedAt ? (
-                      <div className="call-detail-wide">
-                        <dt>Ended</dt>
-                        <dd>{formatCallDate(selectedCall.endedAt)}</dd>
-                      </div>
-                    ) : null}
-                  </dl>
-
-                  <h3 className="history-transcript-title">Transcript</h3>
-                  <ol className="history-transcript">
-                    {selectedCall.transcript.map((entry) => (
-                      <li
-                        className={`history-transcript-entry history-transcript-${entry.speaker}`}
-                        key={entry.id}
-                      >
-                        <div>
-                          <strong>
-                            {entry.speaker === 'aria' ? 'Aria' : 'Customer'}
-                          </strong>
-                          <time dateTime={entry.timestamp}>
-                            {formatCallDate(entry.timestamp)}
-                          </time>
-                        </div>
-                        <p>{entry.text}</p>
-                      </li>
-                    ))}
-                  </ol>
-                </article>
-              ) : null}
-            </section>
           </aside>
         </div>
 
         <section
-          className="panel sample-orders-panel"
-          aria-labelledby="sample-orders-title"
+          className="panel history-panel"
+          aria-labelledby="history-title"
+          ref={historyPanel}
         >
-          <div className="sample-orders-heading">
+          <div className="panel-heading">
             <div>
-              <p className="eyebrow">TEST HELPER</p>
-              <h2 id="sample-orders-title">Sample orders</h2>
-              <p className="sample-orders-description">
-                Use these details to try order verification. Phone digits shown
-                are the last four.
-              </p>
+              <p className="eyebrow">RECENT ACTIVITY</p>
+              <h2 id="history-title">Call history</h2>
             </div>
-            <button
-              className="button button-secondary reset-button"
-              type="button"
-              onClick={handleResetDemoData}
-            >
-              Reset demo data
-            </button>
+            <span className="history-count">
+              {callHistoryState.records.length}{' '}
+              {callHistoryState.records.length === 1 ? 'call' : 'calls'}
+            </span>
           </div>
 
-          {demoOrderState.error ? (
-            <p className="storage-error" role="alert">
-              {demoOrderState.error.message}
-            </p>
-          ) : (
-            <p className="storage-note" role="status">
-              Order status changes use this browser's storage. Use only the
-              fictional sample data for this demo.
-            </p>
-          )}
+          <p className="history-storage-note">
+            {callHistoryState.error
+              ? 'Call history storage needs attention.'
+              : 'Completed calls are saved in this browser.'}{' '}
+            The newest {MAX_SAVED_CALLS} calls are kept.
+          </p>
 
-          <div className="order-table-scroll">
-            <table className="order-table">
-              <caption className="visually-hidden">
-                Aura Skincare sample orders and phone verification digits
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Order ID</th>
-                  <th scope="col">Customer</th>
-                  <th scope="col">Phone (last 4)</th>
-                  <th scope="col">Item</th>
-                  <th scope="col">Value</th>
-                  <th scope="col">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {demoOrderState.orders.map((order) => (
-                  <tr key={order.id}>
-                    <td className="order-id">{order.id}</td>
-                    <td>{order.customerName}</td>
-                    <td className="phone-digits">{order.phoneLastFour}</td>
-                    <td>{order.item}</td>
-                    <td>Rs. {order.valueRupees.toLocaleString('en-IN')}</td>
-                    <td>
-                      <span className="order-status">{order.status}</span>
-                    </td>
-                  </tr>
+          {callHistoryState.error ? (
+            <p className="storage-error" role="alert">
+              {callHistoryState.error.message}
+            </p>
+          ) : null}
+
+          <div
+            className={`history-body${selectedCall ? ' history-body-open' : ''}`}
+          >
+            {callHistoryState.records.length > 0 ? (
+              <div className="history-record-list" aria-label="Saved calls">
+                {callHistoryState.records.map((record) => (
+                  <button
+                    className={`history-record${selectedCallId === record.callId ? ' history-record-selected' : ''}`}
+                    type="button"
+                    key={record.callId}
+                    aria-pressed={selectedCallId === record.callId}
+                    onClick={() => setSelectedCallId(record.callId)}
+                  >
+                    <span className="history-record-heading">
+                      <strong>
+                        {record.customerIntent.replaceAll('_', ' ')}
+                      </strong>
+                      <span>{record.resolutionStatus.replaceAll('_', ' ')}</span>
+                    </span>
+                    <small>{formatCallDate(record.startedAt)}</small>
+                    <span className="history-record-summary">
+                      {record.callSummary}
+                    </span>
+                  </button>
                 ))}
-              </tbody>
-            </table>
+              </div>
+            ) : (
+              <div className="history-empty">
+                <span className="history-mark" aria-hidden="true">—</span>
+                <p>
+                  Completed voice calls with a customer message will appear
+                  here.
+                </p>
+              </div>
+            )}
+
+            {selectedCall ? (
+              <article className="history-detail">
+                <div className="history-detail-heading">
+                  <div>
+                    <p className="eyebrow">SAVED CALL</p>
+                    <h3>{selectedCall.callId}</h3>
+                  </div>
+                  <button
+                    className="preview-button"
+                    type="button"
+                    onClick={() => setSelectedCallId(null)}
+                  >
+                    Close details
+                  </button>
+                </div>
+
+                <dl className="call-detail-grid">
+                  <div>
+                    <dt>Intent</dt>
+                    <dd>{selectedCall.customerIntent.replaceAll('_', ' ')}</dd>
+                  </div>
+                  <div>
+                    <dt>Order</dt>
+                    <dd>{selectedCall.orderId ?? 'Not recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Customer verified</dt>
+                    <dd>{selectedCall.customerVerified ? 'Yes' : 'No'}</dd>
+                  </div>
+                  <div>
+                    <dt>Resolution</dt>
+                    <dd>{selectedCall.resolutionStatus.replaceAll('_', ' ')}</dd>
+                  </div>
+                  <div>
+                    <dt>Tools used</dt>
+                    <dd>{selectedCall.toolsUsed.join(', ') || 'None'}</dd>
+                  </div>
+                  <div>
+                    <dt>Human handoff</dt>
+                    <dd>
+                      {selectedCall.handedOffToHuman
+                        ? 'Simulated handoff prepared'
+                        : 'No'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Language</dt>
+                    <dd>{selectedCall.language}</dd>
+                  </div>
+                  <div>
+                    <dt>Customer sentiment</dt>
+                    <dd>{selectedCall.customerSentiment}</dd>
+                  </div>
+                  <div className="call-detail-wide">
+                    <dt>Voice settings</dt>
+                    <dd>
+                      {selectedCall.voiceSettings.speed.toFixed(1)}x ·{' '}
+                      {selectedCall.voiceSettings.tone} ·{' '}
+                      {selectedCall.voiceSettings.replyLength} ·{' '}
+                      {selectedCall.voiceSettings.language} ·{' '}
+                      {selectedCall.voiceSettings.voiceId || 'Browser default'}
+                    </dd>
+                  </div>
+                  <div className="call-detail-wide">
+                    <dt>Call summary</dt>
+                    <dd>{selectedCall.callSummary}</dd>
+                  </div>
+                  <div className="call-detail-wide">
+                    <dt>Started</dt>
+                    <dd>{formatCallDate(selectedCall.startedAt)}</dd>
+                  </div>
+                  {selectedCall.endedAt ? (
+                    <div className="call-detail-wide">
+                      <dt>Ended</dt>
+                      <dd>{formatCallDate(selectedCall.endedAt)}</dd>
+                    </div>
+                  ) : null}
+                </dl>
+
+                <h3 className="history-transcript-title">Transcript</h3>
+                <ol className="history-transcript">
+                  {selectedCall.transcript.map((entry) => (
+                    <li
+                      className={`history-transcript-entry history-transcript-${entry.speaker}`}
+                      key={entry.id}
+                    >
+                      <div>
+                        <strong>
+                          {entry.speaker === 'aria' ? 'Aria' : 'Customer'}
+                        </strong>
+                        <time dateTime={entry.timestamp}>
+                          {formatCallDate(entry.timestamp)}
+                        </time>
+                      </div>
+                      <p>{entry.text}</p>
+                    </li>
+                  ))}
+                </ol>
+              </article>
+            ) : null}
           </div>
         </section>
 
