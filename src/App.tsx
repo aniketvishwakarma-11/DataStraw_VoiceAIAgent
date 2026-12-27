@@ -33,15 +33,31 @@ import {
   createCallRecordDraft,
   finalizeCallRecord,
 } from './domain/callRecords.ts'
+import { isClearYes } from './domain/cancellationConfirmation.ts'
+import { resolveReplyLanguage } from './domain/language.ts'
+import {
+  GREETINGS,
+  SILENCE_CHECK_INS,
+  SILENCE_GOODBYES,
+} from './domain/replies.ts'
 import { getManagerDashboardMetrics } from './domain/dashboardMetrics.ts'
-import type { CallRecord, HandoffRecord, VoiceSettings } from './domain/types.ts'
+import type {
+  CallRecord,
+  HandoffRecord,
+  ReplyLanguage,
+  VoiceSettings,
+} from './domain/types.ts'
 import type { CallHistoryState } from './data/callHistoryStore.ts'
 import type { OrderStoreState } from './data/orderStore.ts'
 import {
+  getNextRecognitionLocale,
   getSpeechRecognitionConstructor,
   getSpeechRecognitionErrorMessage,
   getSpeechRecognitionLocale,
   getSpeechOutputLocale,
+  getSpeechTimeoutMs,
+  isTrailingEcho,
+  pickVoice,
   shouldInterruptSpeech,
 } from './voice/speech.ts'
 import type {
@@ -60,6 +76,10 @@ interface PendingCallEnd {
   endedAt: string
   voiceSettings: VoiceSettings
 }
+
+// Quiet time before Aria checks in, and again before she ends the call.
+const SILENCE_TIMEOUT_MS = 10_000
+const ECHO_WINDOW_MS = 1_500
 
 type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking'
 
@@ -89,6 +109,7 @@ function App() {
   const [voiceSettingsState, setVoiceSettingsState] = useState(() =>
     loadVoiceSettings(),
   )
+  const voiceSettings = voiceSettingsState.settings
   const [availableVoices, setAvailableVoices] = useState<
     SpeechSynthesisVoice[]
   >([])
@@ -96,7 +117,7 @@ function App() {
     {
       id: 'welcome',
       role: 'assistant',
-      text: "Hi, I'm Aria from Aura Skincare. How can I help you today?",
+      text: GREETINGS[resolveReplyLanguage(voiceSettings.language, [])],
     },
   ])
   const [draft, setDraft] = useState('')
@@ -115,7 +136,6 @@ function App() {
       message: 'Checking server-side AI configuration.',
     })
   const [interimTranscript, setInterimTranscript] = useState('')
-  const voiceSettings = voiceSettingsState.settings
   const dashboardMetrics = getManagerDashboardMetrics(
     callHistoryState.records,
   )
@@ -143,6 +163,13 @@ function App() {
   const recognitionRestartTimerRef = useRef<number | null>(null)
   const spokenTextRef = useRef('')
   const speechRunIdRef = useRef(0)
+  const speechTimeoutRef = useRef<number | null>(null)
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null)
+  const lastSpokenRef = useRef({ text: '', endedAt: 0 })
+  const silenceTimerRef = useRef<number | null>(null)
+  const hasCheckedInRef = useRef(false)
+  const replyLanguageRef = useRef<ReplyLanguage>('English')
+  const verifiedOrderIdRef = useRef<string | undefined>(undefined)
 
   useEffect(() => {
     let isMounted = true
@@ -199,6 +226,12 @@ function App() {
       }
       if (recognitionStartTimerRef.current !== null) {
         window.clearTimeout(recognitionStartTimerRef.current)
+      }
+      if (silenceTimerRef.current !== null) {
+        window.clearTimeout(silenceTimerRef.current)
+      }
+      if (speechTimeoutRef.current !== null) {
+        window.clearTimeout(speechTimeoutRef.current)
       }
       if (recognitionRef.current && recognitionStartedRef.current) {
         recognitionRef.current.stop()
@@ -278,12 +311,24 @@ function App() {
       settings,
       error: saveResult.success ? null : saveResult.error,
     })
+    if (patch.language) {
+      replyLanguageRef.current = resolveReplyLanguage(
+        patch.language,
+        getCustomerTexts(),
+      )
+      updateRecognitionLocale()
+    }
   }
 
   function handleResetVoiceSettings() {
     const resetState = resetVoiceSettings()
     voiceSettingsRef.current = resetState.settings
     setVoiceSettingsState(resetState)
+    replyLanguageRef.current = resolveReplyLanguage(
+      resetState.settings.language,
+      getCustomerTexts(),
+    )
+    updateRecognitionLocale()
     setVoicePreviewError(null)
   }
 
@@ -304,10 +349,7 @@ function App() {
       )
       utterance.voice = voice
       utterance.rate = settings.speed
-      utterance.lang = getSpeechOutputLocale(
-        utterance.text,
-        settings.language,
-      )
+      utterance.lang = voice.lang
       utterance.onerror = (event) => {
         setVoicePreviewError(
           `The browser could not preview this voice (${event.error}).`,
@@ -323,6 +365,86 @@ function App() {
   function updateVoiceState(nextState: VoiceState) {
     voiceStateRef.current = nextState
     setVoiceState(nextState)
+    if (nextState === 'listening') {
+      restartSilenceTimer()
+    } else {
+      clearSilenceTimer()
+    }
+  }
+
+  function clearSilenceTimer() {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current)
+      silenceTimerRef.current = null
+    }
+  }
+
+  function restartSilenceTimer() {
+    clearSilenceTimer()
+    // Do not count time spent on the browser's microphone permission prompt.
+    if (voiceCallActiveRef.current && recognitionEverStartedRef.current) {
+      silenceTimerRef.current = window.setTimeout(
+        handleSilence,
+        SILENCE_TIMEOUT_MS,
+      )
+    }
+  }
+
+  function handleSilence() {
+    silenceTimerRef.current = null
+    if (!voiceCallActiveRef.current || voiceStateRef.current !== 'listening') {
+      return
+    }
+    if (hasCheckedInRef.current) {
+      sayAsAria(SILENCE_GOODBYES[replyLanguageRef.current], stopVoiceCall)
+      return
+    }
+    hasCheckedInRef.current = true
+    sayAsAria(SILENCE_CHECK_INS[replyLanguageRef.current])
+  }
+
+  /** Says a line that is not a reply to the customer, such as the greeting. */
+  function sayAsAria(text: string, onFinished?: () => void) {
+    const nextMessages = [
+      ...chatMessagesRef.current,
+      createChatEntry('assistant', text),
+    ]
+    chatMessagesRef.current = nextMessages
+    setChatMessages(nextMessages)
+    if (activeCallRef.current) {
+      activeCallRef.current = appendCallTranscriptEntry(
+        activeCallRef.current,
+        'aria',
+        text,
+        new Date().toISOString(),
+      )
+    }
+    speakReply(text, replyLanguageRef.current, onFinished)
+  }
+
+  function getCustomerTexts(): string[] {
+    return chatMessagesRef.current
+      .filter((message) => message.role === 'user')
+      .map((message) => message.text)
+  }
+
+  function updateRecognitionLocale() {
+    const recognition = recognitionRef.current
+    if (!recognition || !voiceCallActiveRef.current) {
+      return
+    }
+    const locale = getNextRecognitionLocale(
+      voiceSettingsRef.current.language,
+      replyLanguageRef.current,
+    )
+    if (recognition.lang === locale) {
+      return
+    }
+    // The new locale takes effect when onend restarts recognition.
+    recognition.lang = locale
+    if (recognitionStartedRef.current) {
+      recognition.stop()
+    }
   }
 
   function createChatEntry(
@@ -343,12 +465,24 @@ function App() {
   function cancelCurrentSpeech() {
     speechRunIdRef.current += 1
     spokenTextRef.current = ''
+    clearSpeechTimeout()
     if (typeof window.speechSynthesis !== 'undefined') {
       window.speechSynthesis.cancel()
     }
   }
 
-  function speakReply(text: string) {
+  function clearSpeechTimeout() {
+    if (speechTimeoutRef.current !== null) {
+      window.clearTimeout(speechTimeoutRef.current)
+      speechTimeoutRef.current = null
+    }
+  }
+
+  function speakReply(
+    text: string,
+    language: ReplyLanguage,
+    onFinished?: () => void,
+  ) {
     if (!voiceCallActiveRef.current) {
       return
     }
@@ -361,37 +495,44 @@ function App() {
         'Speech output is unavailable in this browser. You can continue by reading the text reply.',
       )
       updateVoiceState('listening')
+      onFinished?.()
       return
     }
 
     const runId = speechRunIdRef.current + 1
     speechRunIdRef.current = runId
     spokenTextRef.current = text
+    clearSpeechTimeout()
+
+    const finishSpeaking = () => {
+      if (runId !== speechRunIdRef.current || !voiceCallActiveRef.current) {
+        return
+      }
+      speechRunIdRef.current += 1
+      clearSpeechTimeout()
+      spokenTextRef.current = ''
+      lastSpokenRef.current = { text, endedAt: performance.now() }
+      updateVoiceState('listening')
+      onFinished?.()
+    }
 
     try {
       window.speechSynthesis.cancel()
       const utterance = new SpeechSynthesisUtterance(text)
       const settings = voiceSettingsRef.current
-      utterance.lang = getSpeechOutputLocale(
-        text,
-        settings.language,
-      )
-      utterance.rate = settings.speed
-      utterance.voice =
+      const locale = getSpeechOutputLocale(text, language)
+      const voice = pickVoice(
+        availableVoicesRef.current,
         availableVoicesRef.current.find(
-          (voice) => getVoiceId(voice) === settings.voiceId,
-        ) ?? null
-      utterance.onstart = () => {
-        if (runId === speechRunIdRef.current && voiceCallActiveRef.current) {
-          updateVoiceState('speaking')
-        }
-      }
-      utterance.onend = () => {
-        if (runId === speechRunIdRef.current && voiceCallActiveRef.current) {
-          spokenTextRef.current = ''
-          updateVoiceState('listening')
-        }
-      }
+          (candidate) => getVoiceId(candidate) === settings.voiceId,
+        ),
+        text,
+        locale,
+      )
+      utterance.lang = voice?.lang ?? locale
+      utterance.rate = settings.speed
+      utterance.voice = voice
+      utterance.onend = finishSpeaking
       utterance.onerror = (event) => {
         if (
           runId !== speechRunIdRef.current ||
@@ -399,19 +540,26 @@ function App() {
         ) {
           return
         }
-        spokenTextRef.current = ''
         setVoiceError(
           `The browser could not speak this reply (${event.error}). The text is still available in the conversation.`,
         )
-        updateVoiceState('listening')
+        finishSpeaking()
       }
+      // Chrome can drop an unreferenced utterance and never fire its end event.
+      utteranceRef.current = utterance
+      speechTimeoutRef.current = window.setTimeout(() => {
+        if (runId === speechRunIdRef.current) {
+          window.speechSynthesis.cancel()
+          finishSpeaking()
+        }
+      }, getSpeechTimeoutMs(text, settings.speed))
+      updateVoiceState('speaking')
       window.speechSynthesis.speak(utterance)
     } catch {
-      spokenTextRef.current = ''
       setVoiceError(
         'The browser could not start spoken output. The text reply is still available.',
       )
-      updateVoiceState('listening')
+      finishSpeaking()
     }
   }
 
@@ -443,6 +591,7 @@ function App() {
     setIsSending(true)
     setChatError(null)
     setHandoffRecord(null)
+    hasCheckedInRef.current = false
     if (voiceCallActiveRef.current) {
       updateVoiceState('thinking')
     }
@@ -464,7 +613,19 @@ function App() {
       const actionResult = replyToAgentMessage(
         agentReply,
         demoOrderStateRef.current.orders,
+        {
+          tone: voiceSettingsRef.current.tone,
+          replyLength: voiceSettingsRef.current.replyLength,
+        },
+        verifiedOrderIdRef.current,
       )
+      replyLanguageRef.current = agentReply.language
+      if (
+        actionResult.callMetadata.customerVerified &&
+        actionResult.callMetadata.orderId
+      ) {
+        verifiedOrderIdRef.current = actionResult.callMetadata.orderId
+      }
       let assistantText = actionResult.assistantText
       let callMetadata = actionResult.callMetadata
 
@@ -510,7 +671,8 @@ function App() {
       chatMessagesRef.current = nextMessages
       setChatMessages(nextMessages)
       if (voiceCallActiveRef.current) {
-        speakReply(assistantText)
+        speakReply(assistantText, agentReply.language)
+        updateRecognitionLocale()
       }
     } catch (error) {
       chatMessagesRef.current = previousMessages
@@ -553,6 +715,7 @@ function App() {
     }
     speechRunIdRef.current += 1
     spokenTextRef.current = ''
+    clearSpeechTimeout()
 
     if (recognitionRestartTimerRef.current !== null) {
       window.clearTimeout(recognitionRestartTimerRef.current)
@@ -660,21 +823,38 @@ function App() {
       new Date().toISOString(),
       voiceSettingsRef.current,
     )
+    // A new call is a new customer: nothing from the last one may carry over.
+    replyLanguageRef.current = resolveReplyLanguage(
+      voiceSettingsRef.current.language,
+      [],
+    )
+    verifiedOrderIdRef.current = undefined
+    hasCheckedInRef.current = false
+    lastSpokenRef.current = { text: '', endedAt: 0 }
+    chatMessagesRef.current = []
+    setChatMessages([])
+    setHandoffRecord(null)
+    setChatError(null)
+    setDraft('')
     recognition.onstart = () => {
+      if (recognitionRef.current !== recognition) {
+        return
+      }
+      const isFirstStart = !recognitionEverStartedRef.current
       recognitionEverStartedRef.current = true
       if (recognitionStartTimerRef.current !== null) {
         window.clearTimeout(recognitionStartTimerRef.current)
         recognitionStartTimerRef.current = null
       }
-      if (
-        voiceCallActiveRef.current &&
-        voiceStateRef.current !== 'thinking' &&
-        voiceStateRef.current !== 'speaking'
-      ) {
-        updateVoiceState('listening')
+      // Chrome restarts recognition often; only the first start is the pickup.
+      if (isFirstStart && voiceCallActiveRef.current) {
+        sayAsAria(GREETINGS[replyLanguageRef.current])
       }
     }
     recognition.onresult = (event) => {
+      if (recognitionRef.current !== recognition) {
+        return
+      }
       const finalParts: string[] = []
       const interimParts: string[] = []
       let finalConfidence = 1
@@ -708,6 +888,20 @@ function App() {
         voiceStateRef.current === 'speaking' ? '' : interimParts.join(' '),
       )
       const finalText = finalParts.join(' ').trim()
+      if (voiceStateRef.current === 'listening') {
+        const { text: lastSpoken, endedAt } = lastSpokenRef.current
+        if (
+          finalText &&
+          performance.now() - endedAt < ECHO_WINDOW_MS &&
+          !isClearYes(finalText) &&
+          isTrailingEcho(finalText, lastSpoken)
+        ) {
+          return
+        }
+        if (finalText || interimParts.length > 0) {
+          restartSilenceTimer()
+        }
+      }
       if (!finalText || !voiceCallActiveRef.current || isSendingRef.current) {
         return
       }
@@ -727,8 +921,15 @@ function App() {
 
       void sendChatTurn(finalText)
     }
-    recognition.onerror = handleSpeechRecognitionError
+    recognition.onerror = (event) => {
+      if (recognitionRef.current === recognition) {
+        handleSpeechRecognitionError(event)
+      }
+    }
     recognition.onend = () => {
+      if (recognitionRef.current !== recognition) {
+        return
+      }
       recognitionStartedRef.current = false
       processedResultIndexRef.current = 0
       if (!voiceCallActiveRef.current) {
@@ -745,9 +946,9 @@ function App() {
 
     voiceCallActiveRef.current = true
     setIsCallActive(true)
-    updateVoiceState('listening')
     recognitionRef.current = recognition
     recognitionEverStartedRef.current = false
+    updateVoiceState('listening')
     recognitionStartTimerRef.current = window.setTimeout(() => {
       recognitionStartTimerRef.current = null
       if (
@@ -934,7 +1135,12 @@ function App() {
               <textarea
                 id="chat-message"
                 maxLength={MAX_CHAT_MESSAGE_LENGTH}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => {
+                  setDraft(event.target.value)
+                  if (voiceStateRef.current === 'listening') {
+                    restartSilenceTimer()
+                  }
+                }}
                 placeholder="Write a message to Aria…"
                 required
                 rows={2}
@@ -1261,8 +1467,9 @@ function App() {
                     <option value="Hinglish">Hinglish (best effort)</option>
                   </select>
                   <small>
-                    Speech recognition uses the selected language when the next
-                    call starts. Hinglish uses English (India) recognition.
+                    Applies from Aria's next reply. Auto-detect starts listening
+                    in English (India) and switches to Hindi when the customer
+                    does.
                   </small>
                 </label>
 
@@ -1345,8 +1552,7 @@ function App() {
                 {callHistoryState.error
                   ? 'Call history storage needs attention.'
                   : 'Completed calls are saved in this browser.'}{' '}
-                The newest {MAX_SAVED_CALLS} calls are kept; sentiment is not
-                automatically inferred.
+                The newest {MAX_SAVED_CALLS} calls are kept.
               </p>
 
               {callHistoryState.error ? (

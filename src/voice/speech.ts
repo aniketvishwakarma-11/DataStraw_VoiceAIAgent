@@ -1,4 +1,8 @@
-import type { VoiceLanguagePreference } from '../domain/types.ts'
+import { hasDevanagari, toWords } from '../domain/language.ts'
+import type {
+  ReplyLanguage,
+  VoiceLanguagePreference,
+} from '../domain/types.ts'
 
 export type SpeechInputLanguage = VoiceLanguagePreference
 
@@ -8,17 +12,45 @@ export function getSpeechRecognitionLocale(
   return language === 'Hindi' ? 'hi-IN' : 'en-IN'
 }
 
+/**
+ * Browser recognition handles one locale at a time. On Auto-detect a call
+ * starts in English (India), then follows the language the customer uses.
+ */
+export function getNextRecognitionLocale(
+  preference: SpeechInputLanguage,
+  customerLanguage: ReplyLanguage,
+): 'en-IN' | 'hi-IN' {
+  if (preference !== 'Auto-detect') {
+    return getSpeechRecognitionLocale(preference)
+  }
+  return customerLanguage === 'English' ? 'en-IN' : 'hi-IN'
+}
+
+/** Hindi voices also read romanised Hinglish more naturally. */
 export function getSpeechOutputLocale(
   text: string,
-  language: SpeechInputLanguage,
+  language: ReplyLanguage,
 ): 'en-IN' | 'hi-IN' {
-  if (language === 'Hindi') {
-    return 'hi-IN'
+  return language !== 'English' || hasDevanagari(text) ? 'hi-IN' : 'en-IN'
+}
+
+/** Uses the manager's voice unless it cannot read the script of the reply. */
+export function pickVoice<T extends { lang: string }>(
+  voices: readonly T[],
+  selectedVoice: T | undefined,
+  text: string,
+  locale: 'en-IN' | 'hi-IN',
+): T | null {
+  const isHindiVoice = (voice: T) => /^hi\b/i.test(voice.lang.replace('_', '-'))
+  if (selectedVoice && (!hasDevanagari(text) || isHindiVoice(selectedVoice))) {
+    return selectedVoice
   }
-  if (language !== 'Auto-detect') {
-    return 'en-IN'
-  }
-  return /[\u0900-\u097f]/u.test(text) ? 'hi-IN' : 'en-IN'
+  return locale === 'hi-IN' ? (voices.find(isHindiVoice) ?? null) : null
+}
+
+/** Generous upper bound, used only if the browser never reports the end. */
+export function getSpeechTimeoutMs(text: string, speed: number): number {
+  return 8_000 + (text.length * 150) / speed
 }
 
 export function getSpeechRecognitionErrorMessage(
@@ -46,7 +78,7 @@ export function getSpeechRecognitionErrorMessage(
 }
 
 function normalizeSpeechText(text: string): string {
-  return text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  return toWords(text).join(' ')
 }
 
 export function shouldInterruptSpeech(
@@ -63,7 +95,10 @@ export function shouldInterruptSpeech(
   if (recognizedWords.length === 1) {
     return (
       confidence >= 0.8 &&
-      ['no', 'stop', 'wait', 'hold'].includes(recognizedWords[0])
+      [
+        'no', 'stop', 'wait', 'hold', 'nahi', 'nahin', 'ruko', 'rukiye',
+        'नहीं', 'रुको', 'रुकिए',
+      ].includes(recognizedWords[0])
     )
   }
 
@@ -77,6 +112,29 @@ export function shouldInterruptSpeech(
   }
 
   return true
+}
+
+/**
+ * Recognition results arrive a moment after Aria stops, so her last words can
+ * still come back through the microphone.
+ */
+export function isTrailingEcho(
+  recognizedText: string,
+  lastSpokenText: string,
+): boolean {
+  const recognized = normalizeSpeechText(recognizedText)
+  const spoken = normalizeSpeechText(lastSpokenText)
+  if (recognized === '' || spoken === '') {
+    return false
+  }
+  if (` ${spoken}`.endsWith(` ${recognized}`)) {
+    return true
+  }
+  const words = recognized.split(' ')
+  const spokenWords = new Set(spoken.split(' '))
+  const overlap =
+    words.filter((word) => spokenWords.has(word)).length / words.length
+  return words.length >= 4 && overlap >= 0.8
 }
 
 export interface SpeechRecognitionAlternativeLike {
