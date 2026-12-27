@@ -7,7 +7,7 @@ Aria is a browser voice agent that answers customer calls for a mock skincare br
 You need Node.js 22.18 or newer, Chrome, and a free Gemini API key from [Google AI Studio](https://aistudio.google.com/).
 
 1. Install the packages: `npm install`
-2. Copy `.env.example` to `.env.local` and add your key as `GEMINI_API_KEY`.
+2. Copy `.env.example` to `.env` and add your key as `GEMINI_API_KEY`.
 3. Start the app with its API: `npx vercel dev`
 4. Open the address it prints, click **Start call**, and allow the microphone.
 
