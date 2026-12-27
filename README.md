@@ -1,9 +1,64 @@
-# Aura Skincare Voice Support Demo
+# Aria: voice support for Aura Skincare
+
+Aria is a browser voice agent that answers customer calls for a mock skincare brand. She looks up orders, cancels them when the policy allows, and hands over to a person when needed. A support manager controls how she sounds and reviews every call.
+
+## Setup
+
+You need Node.js 22.18 or newer, Chrome, and a free Gemini API key from [Google AI Studio](https://aistudio.google.com/).
+
+1. Install the packages: `npm install`
+2. Copy `.env.example` to `.env.local` and add your key as `GEMINI_API_KEY`.
+3. Start the app with its API: `npx vercel dev`
+4. Open the address it prints, click **Start call**, and allow the microphone.
+
+`npm run dev` starts only the screen. The API routes in `api/` need the Vercel runtime.
+
+Checks: `npm test`, `npm run lint`, `npm run build`.
+
+To deploy, import the repository in Vercel and add `GEMINI_API_KEY` as an environment variable.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Mic[Microphone] --> STT[Chrome speech recognition]
+  STT --> App[React app]
+  App -->|conversation and settings| API[/api/chat on Vercel/]
+  API -->|policies and rules| Gemini[Gemini]
+  Gemini -->|reply and proposed action| API
+  API -->|checked reply and action| App
+  App --> Tools[Order tools in code]
+  Tools --> App
+  App --> TTS[Chrome speech synthesis] --> Speaker[Speaker]
+  App --> Store[(localStorage: orders, settings, calls)]
+  Store --> Dash[Manager dashboard and call history]
+```
+
+The model only proposes an action. The server checks it, and the order tools decide:
+
+- `get_order_details` shares nothing until the order ID and phone digits match.
+- `cancel_order` refuses any order that is not in Processing. It runs only after Aria named that order and the customer gave a clear yes, in English, Hindi or Hinglish.
+- `transfer_to_human` prepares a simulated handoff with the customer, order, reason and summary.
+
+Replies about orders are fixed sentences for each language, tone and length, so a tool result is never reworded incorrectly.
+
+| To find | Look in |
+| --- | --- |
+| Call flow, greeting, silence, interruptions | `src/App.tsx`, `src/voice/speech.ts` |
+| Prompt, model choice, reply checks | `src/server/chatHandler.ts` |
+| Policies and order rules | `src/domain/policies.ts`, `src/domain/orderTools.ts` |
+| Cancellation yes, languages, order replies | `src/domain/cancellationConfirmation.ts`, `language.ts`, `replies.ts` |
+| Saved orders, settings and calls | `src/data/` |
 
 ## Section 4 feature: Manager dashboard
 
-The manager dashboard gives Aura's support team a quick view of recent calls, resolution rate, common reasons for calling, and calls that still need attention. It uses the call records already saved by the app, so it does not require a separate analytics service or extra customer data. We chose this option because it makes existing call history actionable while keeping the demo focused and easy to explain.
+The dashboard helps Aura's support manager see calls handled, the share resolved, the top reasons for calling, and which calls still need follow-up. Selecting a follow-up opens its transcript. We chose it because the calls are already recorded, and the manager's next question is what to act on. It needs no extra service or customer data.
 
-## AI service status
+## Known limitations
 
-The app checks whether the server has `GEMINI_API_KEY` configured through `/api/status`. That endpoint returns only a configured/not-configured value; the key itself is never sent to the browser. Vite's standard development server does not run the Vercel API routes, so local API testing requires the Vercel development runtime.
+- Speech uses Chrome's built-in recognition and voices, so accuracy and voice choice depend on the browser and computer.
+- Chrome listens in one language at a time. On Auto-detect a call starts in English (India) and moves to Hindi after the customer's first Hindi or Hinglish message, so that first message may be misheard. Choosing Hindi in the panel avoids this.
+- Headphones work best. On loud speakers Aria can sometimes hear herself, although likely echoes are filtered out.
+- Orders, settings and calls are saved in one browser and are not shared between devices. The newest 50 calls are kept.
+- The order tools run in the browser on demo data. A real shop would run them on the server.
+- The free Gemini tier has request limits and busy periods. A second model is tried automatically, and any failure is shown on screen.
