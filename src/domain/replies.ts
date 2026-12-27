@@ -330,6 +330,16 @@ export const ASK_DAMAGE_DETAILS: FixedReply = {
     'Mujhe afsos hai ki yeh aise pahuncha. Please apna order ID aur phone number ke last four digits bataiye, main saari details team ko de doongi. Damage ki photos ready rakhiye.',
 }
 
+/** Used when the customer has already said which order it is. */
+export const ASK_DAMAGE_DIGITS: FixedReply = {
+  English:
+    "I'm so sorry it arrived like that. Please tell me the last four digits of your phone number, and I'll pass everything to a teammate. Keep photos of the damage ready.",
+  Hindi:
+    'मुझे अफ़सोस है कि यह ऐसे पहुँचा। कृपया अपने फ़ोन नंबर के आख़िरी चार अंक बताइए, मैं सारी जानकारी टीम को दे दूँगी। नुकसान की फ़ोटो तैयार रखिए।',
+  Hinglish:
+    'Mujhe afsos hai ki yeh aise pahuncha. Please apne phone number ke last four digits bataiye, main saari details team ko de doongi. Damage ki photos ready rakhiye.',
+}
+
 export const TECHNICAL_PROBLEM: FixedReply = {
   English: 'Sorry, I had a technical problem. Could you say that again?',
   Hindi: 'माफ़ कीजिए, एक तकनीकी दिक्कत आ गई। क्या आप फिर से बोल सकते हैं?',

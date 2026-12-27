@@ -11,6 +11,7 @@ import {
 import { lookupPolicy } from '../domain/policies.ts'
 import {
   ASK_DAMAGE_DETAILS,
+  ASK_DAMAGE_DIGITS,
   COVERED_REPLIES,
   NOTHING_CHANGED,
   PLEASE_REPEAT,
@@ -701,7 +702,7 @@ function buildDamageReply(
   }
   const language = getReplyLanguage(messages, settings)
   return {
-    reply: ASK_DAMAGE_DETAILS[language],
+    reply: (orderId ? ASK_DAMAGE_DIGITS : ASK_DAMAGE_DETAILS)[language],
     intent: 'DAMAGED_ITEM',
     language,
     sentiment,
@@ -714,7 +715,9 @@ function wasAskedForDamageDetails(messages: readonly ChatMessage[]): boolean {
   const previous = messages.at(-2)
   return (
     previous?.role === 'assistant' &&
-    Object.values(ASK_DAMAGE_DETAILS).includes(previous.text)
+    [ASK_DAMAGE_DETAILS, ASK_DAMAGE_DIGITS].some((replies) =>
+      Object.values(replies).includes(previous.text),
+    )
   )
 }
 

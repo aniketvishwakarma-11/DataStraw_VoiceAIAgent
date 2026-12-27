@@ -810,7 +810,11 @@ test('asks once for the order before handing over a damaged product', async () =
   const unused = { reply: 'x', intent: 'OTHER', action: null }
   const asked = await answer(['my order 103 arrived broken'], unused)
   assert.equal(asked.action, null)
-  assert.match(asked.reply, /order ID and the last four digits/)
+  assert.match(asked.reply, /tell me the last four digits/)
+  assert.match(
+    (await answer(['it arrived broken'], unused)).reply,
+    /order ID and the last four digits/,
+  )
 
   const given = await answer(['my order 103 arrived broken', asked.reply, '1 1 7 7'], unused)
   assert.equal(given.intent, 'DAMAGED_ITEM')
