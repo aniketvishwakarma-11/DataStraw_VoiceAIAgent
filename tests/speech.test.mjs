@@ -6,7 +6,6 @@ import {
   getSpeechRecognitionConstructor,
   getSpeechRecognitionLocale,
   getSpeechOutputLocale,
-  isTrailingEcho,
   pickVoice,
   shouldInterruptSpeech,
 } from '../src/voice/speech.ts'
@@ -100,14 +99,6 @@ test('keeps the chosen voice unless it cannot read Hindi script', () => {
   assert.equal(pickVoice(voices, english, 'नमस्ते', 'hi-IN'), hindi)
   assert.equal(pickVoice(voices, undefined, 'Namaste', 'hi-IN'), hindi)
   assert.equal(pickVoice([english], undefined, 'नमस्ते', 'hi-IN'), null)
-})
-
-test('drops the tail of Aria\'s own speech but keeps a real answer', () => {
-  const spoken = 'Please tell me the order ID and the last four phone digits.'
-  assert.equal(isTrailingEcho('last four phone digits', spoken), true)
-  assert.equal(isTrailingEcho('order ID and last four digits', spoken), true)
-  assert.equal(isTrailingEcho('ORD-103 1177', spoken), false)
-  assert.equal(isTrailingEcho('क्या आप लाइन पर हैं', 'क्या आप लाइन पर हैं?'), true)
 })
 
 test('single Hindi stop words can interrupt Aria', () => {

@@ -56,7 +56,6 @@ import {
   getSpeechRecognitionLocale,
   getSpeechOutputLocale,
   getSpeechTimeoutMs,
-  isTrailingEcho,
   pickVoice,
   shouldInterruptSpeech,
 } from './voice/speech.ts'
@@ -64,6 +63,7 @@ import type {
   SpeechRecognitionErrorEventLike,
   SpeechRecognitionLike,
 } from './voice/speech.ts'
+import { removeEcho } from './voice/echo.ts'
 import './App.css'
 
 interface ChatEntry extends ChatMessage {
@@ -79,7 +79,8 @@ interface PendingCallEnd {
 
 // Quiet time before Aria checks in, and again before she ends the call.
 const SILENCE_TIMEOUT_MS = 10_000
-const ECHO_WINDOW_MS = 1_500
+// Chrome can deliver Aria's own words a few seconds after she stops speaking.
+const ECHO_WINDOW_MS = 5_000
 
 type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking'
 
@@ -463,6 +464,10 @@ function App() {
   }
 
   function cancelCurrentSpeech() {
+    lastSpokenRef.current = {
+      text: spokenTextRef.current,
+      endedAt: performance.now(),
+    }
     speechRunIdRef.current += 1
     spokenTextRef.current = ''
     clearSpeechTimeout()
@@ -884,23 +889,27 @@ function App() {
         }
       }
 
+      const { text: lastSpoken, endedAt } = lastSpokenRef.current
+      const recentlySpoken =
+        performance.now() - endedAt < ECHO_WINDOW_MS ? lastSpoken : ''
+      const withoutEcho = (text: string) =>
+        [recentlySpoken, spokenTextRef.current].reduce(removeEcho, text)
+
       setInterimTranscript(
-        voiceStateRef.current === 'speaking' ? '' : interimParts.join(' '),
+        voiceStateRef.current === 'speaking'
+          ? ''
+          : withoutEcho(interimParts.join(' ')),
       )
-      const finalText = finalParts.join(' ').trim()
-      if (voiceStateRef.current === 'listening') {
-        const { text: lastSpoken, endedAt } = lastSpokenRef.current
-        if (
-          finalText &&
-          performance.now() - endedAt < ECHO_WINDOW_MS &&
-          !isClearYes(finalText) &&
-          isTrailingEcho(finalText, lastSpoken)
-        ) {
-          return
-        }
-        if (finalText || interimParts.length > 0) {
-          restartSilenceTimer()
-        }
+      const heardText = finalParts.join(' ').trim()
+      const finalText =
+        voiceStateRef.current === 'listening' && isClearYes(heardText)
+          ? heardText
+          : withoutEcho(heardText)
+      if (
+        voiceStateRef.current === 'listening' &&
+        (finalText || interimParts.length > 0)
+      ) {
+        restartSilenceTimer()
       }
       if (!finalText || !voiceCallActiveRef.current || isSendingRef.current) {
         return

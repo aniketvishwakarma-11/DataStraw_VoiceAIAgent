@@ -114,29 +114,6 @@ export function shouldInterruptSpeech(
   return true
 }
 
-/**
- * Recognition results arrive a moment after Aria stops, so her last words can
- * still come back through the microphone.
- */
-export function isTrailingEcho(
-  recognizedText: string,
-  lastSpokenText: string,
-): boolean {
-  const recognized = normalizeSpeechText(recognizedText)
-  const spoken = normalizeSpeechText(lastSpokenText)
-  if (recognized === '' || spoken === '') {
-    return false
-  }
-  if (` ${spoken}`.endsWith(` ${recognized}`)) {
-    return true
-  }
-  const words = recognized.split(' ')
-  const spokenWords = new Set(spoken.split(' '))
-  const overlap =
-    words.filter((word) => spokenWords.has(word)).length / words.length
-  return words.length >= 4 && overlap >= 0.8
-}
-
 export interface SpeechRecognitionAlternativeLike {
   transcript: string
   confidence: number
