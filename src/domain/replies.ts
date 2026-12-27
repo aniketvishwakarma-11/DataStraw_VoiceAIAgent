@@ -1,3 +1,4 @@
+import { isReturnEligible } from './policies.ts'
 import type {
   Order,
   OrderDetails,
@@ -101,6 +102,60 @@ export function orderDetailsReply(
   return withOpener(style, 'good', body)
 }
 
+/** Answers a return request for a verified order; the window is checked here. */
+export function returnReply(order: OrderDetails, style: ReplyStyle): string {
+  const verified = pick(style, {
+    English: `I verified ${order.id}, your ${order.item}.`,
+    Hindi: `मैंने ${order.id} वेरिफ़ाई कर लिया है, आपका ${order.item}।`,
+    Hinglish: `Maine ${order.id} verify kar liya hai, aapka ${order.item}.`,
+  })
+  const days = order.daysSinceDelivery
+  if (order.status !== 'Delivered' || days === undefined) {
+    return withOpener(
+      style,
+      'good',
+      `${verified} ${pick(style, {
+        English: `Its status is ${order.status}, so it cannot be returned now. Returns are accepted within 7 days after delivery.`,
+        Hindi: `यह ${HINDI_STATUS[order.status]} है, इसलिए अभी रिटर्न नहीं हो सकता। रिटर्न डिलीवरी के बाद 7 दिन के अंदर होता है।`,
+        Hinglish: `Iska status ${order.status} hai, isliye abhi return nahi ho sakta. Return delivery ke baad 7 din ke andar hota hai.`,
+      })}`,
+    )
+  }
+  const isInWindow = isReturnEligible({
+    daysSinceDelivery: days,
+    itemIsOpened: false,
+    itemIsUsed: false,
+    inOriginalPackaging: true,
+  })
+  const deliveredOn = localizeNotes(
+    days === 1 ? 'Delivered yesterday.' : `Delivered ${days} days ago.`,
+    style.language,
+  )
+  return withOpener(
+    style,
+    isInWindow ? 'good' : 'bad',
+    `${verified} ${deliveredOn} ${
+      isInWindow
+        ? pick(style, {
+            English:
+              'That is within the 7-day window, so it can be returned if it is unopened, unused and in its original packaging.',
+            Hindi:
+              'यह 7 दिन के अंदर है, इसलिए रिटर्न हो सकता है, अगर यह बिना खुला, बिना इस्तेमाल किया हुआ और अपनी असली पैकिंग में हो।',
+            Hinglish:
+              'Yeh 7 din ke andar hai, isliye return ho sakta hai, agar yeh bina khula, bina use kiya hua aur original packing mein ho.',
+          })
+        : pick(style, {
+            English:
+              'Returns are accepted only within 7 days of delivery, so this one can no longer be returned.',
+            Hindi:
+              'रिटर्न सिर्फ़ डिलीवरी के 7 दिन के अंदर होता है, इसलिए अब यह रिटर्न नहीं हो सकता।',
+            Hinglish:
+              'Return sirf delivery ke 7 din ke andar hota hai, isliye ab yeh return nahi ho sakta.',
+          })
+    }`,
+  )
+}
+
 export function confirmCancellationReply(
   order: OrderDetails,
   style: ReplyStyle,
@@ -110,9 +165,9 @@ export function confirmCancellationReply(
     style,
     'good',
     pick(style, {
-      English: `I verified ${order.id}, your ${order.item}. It is still Processing${detail ? ', so it can be cancelled, but this cannot be undone' : ''}. Would you like me to cancel ${order.id}? Please say yes to confirm.`,
-      Hindi: `मैंने ${order.id} वेरिफ़ाई कर लिया है, आपका ${order.item}। यह अभी प्रोसेसिंग में है${detail ? ', इसलिए कैंसल हो सकता है, लेकिन बाद में वापस नहीं होगा' : ''}। क्या मैं ${order.id} कैंसल कर दूँ? कन्फर्म करने के लिए हाँ बोलिए।`,
-      Hinglish: `Maine ${order.id} verify kar liya hai, aapka ${order.item}. Yeh abhi Processing mein hai${detail ? ', isliye cancel ho sakta hai, lekin baad mein wapas nahi hoga' : ''}. Kya main ${order.id} cancel kar doon? Confirm karne ke liye haan boliye.`,
+      English: `I verified ${order.id}, your ${order.item}. It is still Processing${detail ? ', so it can be cancelled, but this cannot be undone' : ''}. Would you like me to cancel ${order.id}?`,
+      Hindi: `मैंने ${order.id} वेरिफ़ाई कर लिया है, आपका ${order.item}। यह अभी प्रोसेसिंग में है${detail ? ', इसलिए कैंसल हो सकता है, लेकिन बाद में वापस नहीं होगा' : ''}। क्या आप ${order.id} कैंसल करना चाहते हैं?`,
+      Hinglish: `Maine ${order.id} verify kar liya hai, aapka ${order.item}. Yeh abhi Processing mein hai${detail ? ', isliye cancel ho sakta hai, lekin baad mein wapas nahi hoga' : ''}. Kya aap ${order.id} cancel karna chahte hain?`,
     }),
   )
 }
@@ -216,6 +271,69 @@ export function toolErrorReply(code: ToolErrorCode, style: ReplyStyle): string {
     Hinglish:
       'Main yeh complete nahi kar payi. Please apna order ID aur phone number ke last four digits bataiye.',
   })
+}
+
+type FixedReply = Record<ReplyLanguage, string>
+
+/** Policy answers used when the model tries to hand over a covered question. */
+export const COVERED_REPLIES: Record<
+  'RETURN' | 'CANCEL_ORDER' | 'MEDICAL_ADVICE' | 'DISCOUNT',
+  FixedReply
+> = {
+  RETURN: {
+    English:
+      "I'm sorry, I can't approve that. Returns are accepted only within 7 days of delivery, for items that are unopened, unused and in their original packaging.",
+    Hindi:
+      'माफ़ कीजिए, मैं इसकी मंज़ूरी नहीं दे सकती। रिटर्न सिर्फ़ डिलीवरी के 7 दिन के अंदर होता है, जब प्रोडक्ट बिना खुला, बिना इस्तेमाल किया हुआ और अपनी असली पैकिंग में हो।',
+    Hinglish:
+      'Sorry, main ise approve nahi kar sakti. Return sirf delivery ke 7 din ke andar hota hai, jab product bina khula, bina use kiya hua aur original packing mein ho.',
+  },
+  CANCEL_ORDER: {
+    English:
+      'An order can be cancelled only while it is Processing. If it has shipped, you may refuse it at the door. To check yours, please tell me the order ID and the last four digits of your phone number.',
+    Hindi:
+      'ऑर्डर सिर्फ़ प्रोसेसिंग के दौरान कैंसल हो सकता है। अगर वह शिप हो चुका है, तो आप उसे लेने से मना कर सकते हैं। देखने के लिए कृपया ऑर्डर आईडी और फ़ोन नंबर के आख़िरी चार अंक बताइए।',
+    Hinglish:
+      'Order sirf Processing ke dauraan cancel ho sakta hai. Agar ship ho chuka hai, toh aap use lene se mana kar sakte hain. Check karne ke liye order ID aur phone number ke last four digits bataiye.',
+  },
+  MEDICAL_ADVICE: {
+    English:
+      "I'm sorry, I can't give medical advice. Please speak with a doctor about this.",
+    Hindi:
+      'माफ़ कीजिए, मैं मेडिकल सलाह नहीं दे सकती। कृपया इसके बारे में डॉक्टर से बात कीजिए।',
+    Hinglish:
+      'Sorry, main medical advice nahi de sakti. Please iske baare mein doctor se baat kijiye.',
+  },
+  DISCOUNT: {
+    English: "I'm sorry, there is no offer I can share right now.",
+    Hindi: 'माफ़ कीजिए, अभी मेरे पास बताने के लिए कोई ऑफ़र नहीं है।',
+    Hinglish: 'Sorry, abhi mere paas share karne ke liye koi offer nahi hai.',
+  },
+}
+
+/** Replaces a reply that claims something no tool has done. */
+export const NOTHING_CHANGED: FixedReply = {
+  English:
+    'I have not changed or checked any order yet. Please tell me your order ID and the last four digits of your phone number, and I will check it.',
+  Hindi:
+    'मैंने अभी किसी ऑर्डर में कोई बदलाव या जाँच नहीं की है। कृपया अपना ऑर्डर आईडी और फ़ोन नंबर के आख़िरी चार अंक बताइए, मैं देखती हूँ।',
+  Hinglish:
+    'Maine abhi kisi order mein koi change ya check nahi kiya hai. Please apna order ID aur phone number ke last four digits bataiye, main dekhti hoon.',
+}
+
+export const ASK_DAMAGE_DETAILS: FixedReply = {
+  English:
+    "I'm so sorry it arrived like that. Please tell me your order ID and the last four digits of your phone number, and I'll pass everything to a teammate. Keep photos of the damage ready.",
+  Hindi:
+    'मुझे अफ़सोस है कि यह ऐसे पहुँचा। कृपया अपना ऑर्डर आईडी और फ़ोन नंबर के आख़िरी चार अंक बताइए, मैं सारी जानकारी टीम को दे दूँगी। नुकसान की फ़ोटो तैयार रखिए।',
+  Hinglish:
+    'Mujhe afsos hai ki yeh aise pahuncha. Please apna order ID aur phone number ke last four digits bataiye, main saari details team ko de doongi. Damage ki photos ready rakhiye.',
+}
+
+export const TECHNICAL_PROBLEM: FixedReply = {
+  English: 'Sorry, I had a technical problem. Could you say that again?',
+  Hindi: 'माफ़ कीजिए, एक तकनीकी दिक्कत आ गई। क्या आप फिर से बोल सकते हैं?',
+  Hinglish: 'Sorry, ek technical problem aa gayi. Kya aap phir se bol sakte hain?',
 }
 
 export const PLEASE_REPEAT: Record<ReplyLanguage, string> = {

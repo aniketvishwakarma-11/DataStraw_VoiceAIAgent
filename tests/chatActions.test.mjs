@@ -17,6 +17,7 @@ test('displays ordinary agent replies without running a tool', () => {
       intent: 'SHIPPING',
       language: 'English',
       sentiment: 'NEUTRAL',
+      answered: true,
       action: null,
     },
     freshOrders(),
@@ -42,6 +43,7 @@ test('does not mark a follow-up question as resolved without verified details', 
       intent: 'ORDER_STATUS',
       language: 'English',
       sentiment: 'NEUTRAL',
+      answered: true,
       action: null,
     },
     freshOrders(),
@@ -64,7 +66,6 @@ test('verified order lookup reveals details and asks before cancellation', () =>
 
   assert.match(result.assistantText, /I verified ORD-103/)
   assert.match(result.assistantText, /Would you like me to cancel ORD-103/)
-  assert.match(result.assistantText, /say yes to confirm/)
   assert.equal(result.ordersChanged, false)
   assert.equal(result.orders.find((order) => order.id === 'ORD-103').status, 'Processing')
   assert.equal(orders.find((order) => order.id === 'ORD-103').status, 'Processing')
@@ -208,6 +209,7 @@ test('tool replies follow the language, tone and reply length', () => {
         intent: 'ORDER_STATUS',
         language: style.language,
         sentiment: 'NEUTRAL',
+        answered: true,
         action: {
           toolName: 'get_order_details',
           arguments: { orderId: 'ORD-101', phoneLastFour: '4321' },
@@ -243,4 +245,47 @@ test('a handoff says when Aria lacks the information, but not on a simple reques
   assert.match(textFor('UNKNOWN'), /don't have that information/)
   assert.doesNotMatch(textFor('OTHER'), /don't have that information|sorry/)
   assert.match(textFor('DAMAGED_ITEM'), /sorry/)
+})
+
+test('answers a return request with the window of that order', () => {
+  const textFor = (orderId, phoneLastFour, language = 'English') =>
+    executeChatAction(
+      { toolName: 'get_order_details', arguments: { orderId, phoneLastFour } },
+      'RETURN',
+      freshOrders(),
+      { language, tone: 'Friendly', replyLength: 'Short' },
+    ).assistantText
+
+  assert.match(textFor('ORD-102', '8890'), /14 days ago.*no longer be returned/)
+  assert.match(textFor('ORD-104', '5602'), /3 days ago.*can be returned if it is unopened/)
+  assert.match(textFor('ORD-103', '1177'), /Processing, so it cannot be returned now/)
+  assert.match(textFor('ORD-102', '8890', 'Hindi'), /14 दिन पहले.*नहीं हो सकता/)
+  assert.doesNotMatch(textFor('ORD-102', '0000'), /14 days|Sunscreen/)
+})
+
+test('names the customer in a handoff only when the digits match', () => {
+  const handoffFor = (phoneLastFour) =>
+    executeChatAction(
+      {
+        toolName: 'transfer_to_human',
+        arguments: { orderId: 'ORD-103', phoneLastFour, reason: 'Damaged', summary: 'Broken' },
+      },
+      'DAMAGED_ITEM',
+      freshOrders(),
+    )
+  assert.equal(handoffFor('1177').handoff.customerName, 'Ananya Patel')
+  assert.equal(handoffFor('1177').callMetadata.customerVerified, true)
+  assert.equal(handoffFor('0000').handoff.customerName, undefined)
+  assert.equal(handoffFor('0000').callMetadata.customerVerified, false)
+  assert.equal('phoneLastFour' in handoffFor('1177').handoff, false)
+})
+
+test('counts an answer as resolved even when it ends with a polite question', () => {
+  const resolved = (reply, answered) =>
+    replyToAgentMessage(
+      { reply, intent: 'SHIPPING', language: 'English', sentiment: 'NEUTRAL', answered, action: null },
+      freshOrders(),
+    ).callMetadata.resolved
+  assert.equal(resolved('Shipping is free above 499. Anything else?', true), true)
+  assert.equal(resolved('Please tell me when it was delivered.', false), false)
 })

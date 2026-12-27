@@ -32,6 +32,7 @@ test('posts the conversation and returns a validated Aria reply', async () => {
     intent: 'ORDER_STATUS',
     language: 'English',
     sentiment: 'NEUTRAL',
+    answered: true,
     action: null,
   }
 
@@ -68,6 +69,7 @@ test('limits provider context to the most recent 16 chat turns', async () => {
         intent: 'OTHER',
         language: 'English',
         sentiment: 'NEUTRAL',
+        answered: true,
         action: null,
       },
     })
@@ -86,6 +88,7 @@ test('rejects invalid returned action arguments before they reach tool dispatch'
       intent: 'ORDER_STATUS',
       language: 'English',
       sentiment: 'NEUTRAL',
+      answered: true,
       action: {
         toolName: 'get_order_details',
         arguments: { orderId: 'ORD-103', phoneLastFour: 'not-digits' },

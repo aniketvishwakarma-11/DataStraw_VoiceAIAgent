@@ -40,6 +40,7 @@ test('all sample order data matches the assessment', () => {
       paymentMethod: 'Prepaid',
       status: 'Delivered',
       notes: 'Delhivery DL-441029. Delivered 14 days ago.',
+      daysSinceDelivery: 14,
     },
     {
       id: 'ORD-103',
@@ -60,6 +61,7 @@ test('all sample order data matches the assessment', () => {
       paymentMethod: 'Prepaid',
       status: 'Delivered',
       notes: 'BlueDart BD-982377. Delivered 3 days ago.',
+      daysSinceDelivery: 3,
     },
     {
       id: 'ORD-105',
@@ -80,6 +82,7 @@ test('all sample order data matches the assessment', () => {
       paymentMethod: 'COD',
       status: 'Delivered',
       notes: 'BlueDart BD-982410. Delivered yesterday.',
+      daysSinceDelivery: 1,
     },
   ])
 })

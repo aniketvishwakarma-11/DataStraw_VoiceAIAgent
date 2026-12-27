@@ -129,7 +129,13 @@ function parseProposedAction(
   if (value.toolName === 'transfer_to_human') {
     if (
       !hasOnlyKeys(value, ['toolName', 'arguments']) ||
-      !hasOnlyKeys(args, ['customerName', 'orderId', 'reason', 'summary']) ||
+      !hasOnlyKeys(args, [
+        'customerName',
+        'orderId',
+        'phoneLastFour',
+        'reason',
+        'summary',
+      ]) ||
       typeof args.reason !== 'string' ||
       args.reason.trim() === '' ||
       args.reason.length > 300 ||
@@ -140,7 +146,8 @@ function parseProposedAction(
         (typeof args.customerName !== 'string' ||
           args.customerName.trim() === '' ||
           args.customerName.length > 120)) ||
-      (args.orderId !== undefined && !isOrderId(args.orderId))
+      (args.orderId !== undefined && !isOrderId(args.orderId)) ||
+      (args.phoneLastFour !== undefined && !isPhoneLastFour(args.phoneLastFour))
     ) {
       return undefined
     }
@@ -154,6 +161,9 @@ function parseProposedAction(
         ...(typeof args.orderId === 'string'
           ? { orderId: args.orderId }
           : {}),
+        ...(typeof args.phoneLastFour === 'string'
+          ? { phoneLastFour: args.phoneLastFour }
+          : {}),
         reason: args.reason.trim(),
         summary: args.summary.trim(),
       },
@@ -166,13 +176,21 @@ function parseProposedAction(
 function parseAgentReply(value: unknown): AgentReply | null {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['reply', 'intent', 'language', 'sentiment', 'action']) ||
+    !hasOnlyKeys(value, [
+      'reply',
+      'intent',
+      'language',
+      'sentiment',
+      'answered',
+      'action',
+    ]) ||
     typeof value.reply !== 'string' ||
     value.reply.trim() === '' ||
     value.reply.length > 1200 ||
     !isOneOf(value.intent, CUSTOMER_INTENTS) ||
     !isOneOf(value.language, REPLY_LANGUAGES) ||
-    !isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
+    !isOneOf(value.sentiment, CUSTOMER_SENTIMENTS) ||
+    typeof value.answered !== 'boolean'
   ) {
     return null
   }
@@ -190,6 +208,7 @@ function parseAgentReply(value: unknown): AgentReply | null {
     intent: value.intent,
     language: value.language,
     sentiment: value.sentiment,
+    answered: value.answered,
     action,
   }
 }

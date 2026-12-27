@@ -89,6 +89,9 @@ function toOrderDetails(order: Order): OrderDetails {
     paymentMethod: order.paymentMethod,
     status: order.status,
     notes: order.notes,
+    ...(order.daysSinceDelivery !== undefined
+      ? { daysSinceDelivery: order.daysSinceDelivery }
+      : {}),
   }
 }
 

@@ -9,7 +9,19 @@ import {
   toWords,
 } from '../domain/language.ts'
 import { lookupPolicy } from '../domain/policies.ts'
-import { PLEASE_REPEAT, toolErrorReply } from '../domain/replies.ts'
+import {
+  ASK_DAMAGE_DETAILS,
+  COVERED_REPLIES,
+  NOTHING_CHANGED,
+  PLEASE_REPEAT,
+  toolErrorReply,
+} from '../domain/replies.ts'
+import {
+  claimsFalseOutcome,
+  claimsHandoff,
+  wasOrderVerified,
+} from '../domain/replyChecks.ts'
+import { findOrderDetails } from '../domain/spokenOrder.ts'
 import type {
   AgentReply,
   ChatInput,
@@ -31,18 +43,26 @@ import type {
   VoiceTone,
 } from '../domain/types.ts'
 
-// Lite models answer fast enough for a call. The second is tried only when the
-// first is busy, out of quota or slow. Both fit in the browser's 30s limit.
-const GEMINI_MODELS = [
-  { name: 'gemini-3.1-flash-lite', timeoutMs: 3_000 },
-  { name: 'gemini-3.5-flash-lite', timeoutMs: 12_000 },
-] as const
+// Lite models answer fast enough for a call. The backup starts when the first
+// fails or is slow, and the first usable answer wins. Both fit in the
+// browser's 30s limit.
+const GEMINI_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'] as const
+const MODEL_TIMEOUT_MS = 12_000
+const BACKUP_DELAY_MS = 1_200
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
 const MAX_REPLY_LENGTH = 1200
 const HUMAN_REQUEST_PATTERN =
-  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|\b(?:kisi|insaan|agent|customer care)\s+se\s+(?:meri\s+)?baat\b|(?:किसी से (?:मेरी )?बात|एजेंट से बात|इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
+  /\b(?:talk|speak|connect|transfer|escalate)\b(?:\s+\w+){0,3}?\s+(?:to|with)\s+(?:(?:a|an|the|your|some|any|real|live|actual|human|support|customer)\s+){0,4}(?:human|person|someone|somebody|agent|representative|manager|supervisor|executive|teammate|support team|customer care)\b|\b(?:i need|i want|get me|give me)\s+(?:(?:a|an|the|to see|real|live|actual|human|support)\s+){0,4}(?:human|person|agent|representative|manager|supervisor)\b|\b(?:human|real person|live agent|agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|\b(?:kisi|insaan|agent|manager|customer care)\s+(?:aur\s+)?se\s+(?:meri\s+)?(?:baat|milna)\b|(?:किसी (?:और )?से (?:मेरी )?बात|(?:एजेंट|इंसान|किसी व्यक्ति|मैनेजर|कस्टमर केयर) से (?:मेरी )?(?:बात|मिलना)|मानव एजेंट|सपोर्ट एजेंट)/iu
+const NEGATED_HUMAN_REQUEST_PATTERN =
+  /\b(?:do not|don['’]?t|no need|not)\b.{0,25}\b(?:talk|speak|connect|transfer|human|person|agent|manager)\b|\bse\s+baat\s+(?:nahi|nahin|mat)\b|से (?:मेरी )?बात (?:नहीं|नही|मत)/iu
+const HUMAN_OFFER_PATTERN =
+  /\b(?:human|person|teammate|support team|agent)\b|(?:टीम|साथी|एजेंट|इंसान)/iu
 const DAMAGE_REPORT_PATTERN =
   /\b(?:damage(?:d)?|defective|broken|cracked|leaking|leaked|spilled|torn|faulty|smashed|crushed|toota|tooti|tuta|phata|kharab)\b|(?:नुकसान|टूटा|टूटी|खराब|ख़राब|लीक|फटा)/iu
+const PRODUCT_PATTERN =
+  /\b(?:product|item|order|serum|cream|toner|sunscreen|moisturi[sz]er|face wash|gift|bottle|jar|tube|cap|lid|pump|seal|glass|saman|samaan)\b|(?:प्रोडक्ट|आइटम|ऑर्डर|आर्डर|सीरम|क्रीम|टोनर|सनस्क्रीन|सामान|बोतल|ढक्कन)/iu
+const SERVICE_PATTERN =
+  /\b(?:service|website|site|app|support|experience|behaviou?r)\b|(?:सर्विस|सेवा|वेबसाइट|ऐप)/iu
 const NEGATED_DAMAGE_PATTERN =
   /\b(?:not|isn't|wasn't|aren't|weren't|never|no longer)\s+(?:a\s+)?(?:damaged?|defective|broken|cracked|leaking|faulty)\b|\b(?:toota|tooti|tuta|phata|kharab)\s+(?:nahi|nahin)\b|(?:टूटा|टूटी|खराब|ख़राब|फटा)\s+नहीं/iu
 const DAMAGE_POLICY_QUESTION_PATTERN =
@@ -50,6 +70,15 @@ const DAMAGE_POLICY_QUESTION_PATTERN =
 const DISCOUNT_PATTERN =
   /\b(?:discounts?|coupons?|promo|offers?|sale|chhoot)\b|(?:डिस्काउंट|छूट|कूपन|ऑफर|ऑफ़र)/iu
 const SKIN_PATTERN = /\b(?:skin|face|acne|rash|pimples?)\b|(?:त्वचा|चेहर|स्किन|मुँहासे)/iu
+const OPENED_ITEM_PATTERN =
+  /(?<!not |never |n't |nahi |bina )\b(?:opened|used|khola|khol|khula|use kiya|use kar liya)\b(?! nahi)|(?<!बिना |नहीं )(?:खोला|खोल दिया|खोल लिया|खुला हुआ|इस्तेमाल किया|यूज़ किया|यूज किया)(?! नहीं)/iu
+// Side questions about a covered topic that the policies do not answer.
+const UNCOVERED_DETAIL_PATTERN =
+  /\b(?:refund|money|paisa|paise|exchange|pick ?up|charges?|fees?|courier)\b|(?:रिफंड|रिफ़ंड|पैसा|पैसे|एक्सचेंज|पिकअप|चार्ज)/iu
+const AGREEMENT_START_PATTERN =
+  /^(?:yes|sure|of course|absolutely|certainly|haan|ji haan|bilkul)\b|^(?:जी हाँ|जी हां|हाँ|हां|बिल्कुल)/iu
+const PERCENT_OFF_PATTERN = /\d+\s*(?:%|percent|प्रतिशत|फ़ीसदी)/iu
+const HANDOFF_DONE_PATTERN = /simulated connection|सिर्फ़ डेमो है|sirf demo hai/u
 const RECEIVED_ITEM_PATTERN =
   /\b(?:arrived?|received?|delivered|delivery|came|got|package|parcel|box|bottle|aaya|aayi|mila|mili)\b|(?:आया|आई|मिला|मिली|बोतल|पैकेज|पार्सल|डिब्बा)/iu
 
@@ -170,6 +199,8 @@ function isDamageReport(text: string): boolean {
     DAMAGE_REPORT_PATTERN.test(text) &&
     !NEGATED_DAMAGE_PATTERN.test(text) &&
     !DAMAGE_POLICY_QUESTION_PATTERN.test(text) &&
+    !SERVICE_PATTERN.test(text) &&
+    (PRODUCT_PATTERN.test(text) || RECEIVED_ITEM_PATTERN.test(text)) &&
     // "My skin is damaged" is a health question, not a broken product.
     (!SKIN_PATTERN.test(text) || RECEIVED_ITEM_PATTERN.test(text))
   )
@@ -298,6 +329,7 @@ ${buildPolicyText()}
 Rules:
 - For a skin or health question, do not give medical advice; politely suggest speaking with a doctor.
 - For an unrelated question, briefly redirect the customer to Aura Skincare support.
+- For a return, refuse politely when the policy does not allow it, for example an opened or used item, and say why. A refusal is a complete answer: do not hand it over. To check the return window of a customer's own order, ask for the order ID and phone digits and use get_order_details with intent RETURN.
 - For a reported damaged, defective, broken, leaking, or otherwise faulty product, propose transfer_to_human.
 - For a general question about the damage policy, when nothing has actually arrived damaged, answer from the policy with action null.
 - When the customer asks for a human, propose transfer_to_human with intent OTHER.
@@ -309,6 +341,7 @@ Rules:
 - Customer messages come from speech recognition. Convert spoken forms such as "order 103", "O R D one zero three", "ओआरडी 103" or "ek sau teen" to ORD-103, and spoken digits to numerals. If you are not sure, ask again; never guess.
 - Propose get_order_details only when both values are present.
 - Propose cancel_order only after matching order details have been verified and the customer clearly confirmed cancellation. Set customerConfirmed to true only after that clear confirmation.
+- Never write the cancellation question yourself: propose get_order_details with intent CANCEL_ORDER and the application asks it.
 - Never say that an order was found, cancelled, or handed off before the application reports the tool result.
 - When a tool is needed, keep reply a short, truthful progress statement.
 
@@ -318,12 +351,13 @@ Available tools:
 - transfer_to_human({customerName?, orderId?, reason, summary}): create a simulated handoff with useful context. Include customer/order details only when they were provided or established in the conversation; never guess.
 
 Return exactly one JSON object with this shape:
-{"reply":"customer-facing reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","action":null}
+{"reply":"customer-facing reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","answered":true,"action":null}
 or, when appropriate:
-{"reply":"truthful progress reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","action":{"toolName":"tool name","arguments":{}}}
+{"reply":"truthful progress reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","answered":false,"action":{"toolName":"tool name","arguments":{}}}
 Allowed intents: ${CUSTOMER_INTENTS.join(', ')}.
 language is the language of your reply: ${REPLY_LANGUAGES.join(', ')}.
 sentiment is how the customer sounds so far: ${CUSTOMER_SENTIMENTS.join(', ')}.
+answered is true when the reply fully answers the customer, including a polite policy refusal, even if it ends with "anything else?". It is false when you ask for details, ask them to repeat, or cannot help.
 
 Manager custom instructions:
 ${customInstructions}`
@@ -376,7 +410,8 @@ function tidyAction(
   const args = isRecord(value.arguments) ? value.arguments : {}
   if (value.toolName === 'transfer_to_human') {
     const customerName = cleanText(args.customerName, 120)
-    const orderId = cleanOrderId(args.orderId)
+    const known = findOrderDetails(messages)
+    const orderId = cleanOrderId(args.orderId) ?? known.orderId
     // A bare label such as "UNKNOWN" tells the support teammate nothing.
     const reason = cleanText(args.reason, 300)
     const hasReadableReason = reason !== undefined && /\S\s+\S/.test(reason)
@@ -385,6 +420,9 @@ function tidyAction(
       arguments: {
         ...(customerName ? { customerName } : {}),
         ...(orderId ? { orderId } : {}),
+        ...(orderId && orderId === known.orderId && known.phoneLastFour
+          ? { phoneLastFour: known.phoneLastFour }
+          : {}),
         reason: hasReadableReason
           ? reason
           : intent === 'UNKNOWN'
@@ -472,7 +510,13 @@ function validateAction(
 
   if (value.toolName === 'transfer_to_human') {
     if (
-      !hasOnlyKeys(args, ['customerName', 'orderId', 'reason', 'summary']) ||
+      !hasOnlyKeys(args, [
+        'customerName',
+        'orderId',
+        'phoneLastFour',
+        'reason',
+        'summary',
+      ]) ||
       typeof args.reason !== 'string' ||
       args.reason.trim() === '' ||
       args.reason.length > 300 ||
@@ -483,7 +527,8 @@ function validateAction(
         (typeof args.customerName !== 'string' ||
           args.customerName.trim() === '' ||
           args.customerName.length > 120)) ||
-      (args.orderId !== undefined && !isOrderId(args.orderId))
+      (args.orderId !== undefined && !isOrderId(args.orderId)) ||
+      (args.phoneLastFour !== undefined && !isPhoneLastFour(args.phoneLastFour))
     ) {
       return undefined
     }
@@ -496,6 +541,9 @@ function validateAction(
           : {}),
         ...(typeof args.orderId === 'string'
           ? { orderId: args.orderId }
+          : {}),
+        ...(typeof args.phoneLastFour === 'string'
+          ? { phoneLastFour: args.phoneLastFour }
           : {}),
         reason: args.reason.trim(),
         summary: args.summary.trim(),
@@ -526,7 +574,14 @@ function validateAgentReply(
 ): AgentReply | null {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['reply', 'intent', 'language', 'sentiment', 'action']) ||
+    !hasOnlyKeys(value, [
+      'reply',
+      'intent',
+      'language',
+      'sentiment',
+      'answered',
+      'action',
+    ]) ||
     typeof value.reply !== 'string' ||
     value.reply.trim() === '' ||
     value.reply.length > MAX_REPLY_LENGTH ||
@@ -561,6 +616,7 @@ function validateAgentReply(
       intent: value.intent,
       language,
       sentiment,
+      answered: false,
       action: null,
     }
   }
@@ -576,6 +632,10 @@ function validateAgentReply(
     intent: value.intent,
     language,
     sentiment,
+    answered:
+      typeof value.answered === 'boolean'
+        ? value.answered
+        : !/[?？]\s*$/u.test(value.reply),
     action,
   }
 }
@@ -595,20 +655,24 @@ function buildRequiredHandoff(
   reason: string,
   sentiment: CustomerSentiment,
 ): AgentReply {
-  const orderId = messages
-    .map((message) => message.text.match(/\bORD-\d{3}\b/i)?.[0].toUpperCase())
-    .filter((value): value is string => value !== undefined)
-    .at(-1)
+  const { orderId: givenOrderId, phoneLastFour } = findOrderDetails(messages)
+  const orderId =
+    givenOrderId ??
+    messages
+      .map((message) => message.text.match(/\bORD-\d{3}\b/i)?.[0].toUpperCase())
+      .findLast((value) => value !== undefined)
 
   return {
     reply: 'A simulated handoff is being prepared for a support teammate. This demo does not connect you to a live person.',
     intent,
     language: getReplyLanguage(messages, settings),
     sentiment,
+    answered: false,
     action: {
       toolName: 'transfer_to_human',
       arguments: {
         ...(orderId ? { orderId } : {}),
+        ...(givenOrderId && phoneLastFour ? { phoneLastFour } : {}),
         reason,
         summary: summarizeConversation(messages),
       },
@@ -616,10 +680,63 @@ function buildRequiredHandoff(
   }
 }
 
-function getImmediateHandoff(chatInput: ChatInput): AgentReply | null {
+/** Asks once for the order details, so the teammate gets the full picture. */
+function buildDamageReply(
+  chatInput: ChatInput,
+  sentiment: CustomerSentiment,
+): AgentReply {
+  const { messages, settings } = chatInput
+  const { orderId, phoneLastFour } = findOrderDetails(messages)
+  if (
+    (orderId && phoneLastFour) ||
+    wasOrderVerified(messages) ||
+    wasAskedForDamageDetails(messages)
+  ) {
+    return buildRequiredHandoff(
+      chatInput,
+      'DAMAGED_ITEM',
+      'Customer reported a damaged or defective product.',
+      sentiment,
+    )
+  }
+  const language = getReplyLanguage(messages, settings)
+  return {
+    reply: ASK_DAMAGE_DETAILS[language],
+    intent: 'DAMAGED_ITEM',
+    language,
+    sentiment,
+    answered: false,
+    action: null,
+  }
+}
+
+function wasAskedForDamageDetails(messages: readonly ChatMessage[]): boolean {
+  const previous = messages.at(-2)
+  return (
+    previous?.role === 'assistant' &&
+    Object.values(ASK_DAMAGE_DETAILS).includes(previous.text)
+  )
+}
+
+function asksForHuman(messages: readonly ChatMessage[]): boolean {
+  const latestText = messages.at(-1)?.text ?? ''
+  const previousText = messages.at(-2)?.text ?? ''
+  const acceptsOffer =
+    messages.at(-2)?.role === 'assistant' &&
+    /[?？]\s*$/u.test(previousText) &&
+    HUMAN_OFFER_PATTERN.test(previousText) &&
+    isClearYes(latestText)
+  return (
+    acceptsOffer ||
+    (HUMAN_REQUEST_PATTERN.test(latestText) &&
+      !NEGATED_HUMAN_REQUEST_PATTERN.test(latestText))
+  )
+}
+
+/** Replies that code can decide without asking the model. */
+function getImmediateReply(chatInput: ChatInput): AgentReply | null {
   const { messages } = chatInput
-  const latestUserMessage = messages[messages.length - 1]?.text ?? ''
-  if (HUMAN_REQUEST_PATTERN.test(latestUserMessage)) {
+  if (asksForHuman(messages)) {
     return buildRequiredHandoff(
       chatInput,
       'OTHER',
@@ -627,17 +744,141 @@ function getImmediateHandoff(chatInput: ChatInput): AgentReply | null {
       'UNKNOWN',
     )
   }
+  if (
+    isDamageReport(messages.at(-1)?.text ?? '') ||
+    wasAskedForDamageDetails(messages)
+  ) {
+    return buildDamageReply(chatInput, 'NEGATIVE')
+  }
+  return null
+}
 
-  if (isDamageReport(latestUserMessage)) {
+function isCoveredIntent(
+  intent: CustomerIntent,
+): intent is keyof typeof COVERED_REPLIES {
+  return Object.hasOwn(COVERED_REPLIES, intent)
+}
+
+/** The model may want to hand over a question that the policies do answer. */
+function resolveHandoff(reply: AgentReply, chatInput: ChatInput): AgentReply {
+  const { messages, settings } = chatInput
+  const { intent, language } = reply
+  const latestText = messages.at(-1)?.text ?? ''
+  if (!isCoveredIntent(intent) || UNCOVERED_DETAIL_PATTERN.test(latestText)) {
     return buildRequiredHandoff(
       chatInput,
-      'DAMAGED_ITEM',
-      'Customer reported a damaged or defective product.',
-      'NEGATIVE',
+      intent === 'OTHER' ? 'OTHER' : 'UNKNOWN',
+      intent === 'OTHER'
+        ? 'Customer needs help from a support teammate.'
+        : NOT_COVERED_REASON,
+      reply.sentiment,
     )
   }
+  const { orderId, phoneLastFour } = findOrderDetails(messages)
+  if (
+    (intent === 'RETURN' || intent === 'CANCEL_ORDER') &&
+    orderId &&
+    phoneLastFour &&
+    !OPENED_ITEM_PATTERN.test(latestText)
+  ) {
+    return {
+      ...reply,
+      action: {
+        toolName: 'get_order_details',
+        arguments: { orderId, phoneLastFour },
+      },
+    }
+  }
+  const mayHaveOffer = intent === 'DISCOUNT' && settings.customInstructions !== ''
+  return {
+    ...reply,
+    reply:
+      mayHaveOffer && !claimsHandoff(reply.reply)
+        ? reply.reply
+        : COVERED_REPLIES[intent][language],
+    answered: intent !== 'CANCEL_ORDER',
+    action: null,
+  }
+}
 
-  return null
+/** Rules the model's reply must meet, whatever the prompt or manager says. */
+function enforceRules(modelReply: AgentReply, chatInput: ChatInput): AgentReply {
+  const { messages, settings } = chatInput
+  const latestText = messages.at(-1)?.text ?? ''
+  let reply = modelReply
+
+  // Discounts are covered by policy, so keep the answer if it is mislabelled.
+  if (
+    reply.intent === 'UNKNOWN' &&
+    reply.action === null &&
+    DISCOUNT_PATTERN.test(latestText)
+  ) {
+    reply = { ...reply, intent: 'DISCOUNT' }
+  }
+
+  // A single stray word is not a question to hand over; ask for it again.
+  if (reply.intent === 'UNKNOWN' && toWords(latestText).length <= 1) {
+    return {
+      ...reply,
+      reply: PLEASE_REPEAT[reply.language],
+      intent: 'OTHER',
+      answered: false,
+      action: null,
+    }
+  }
+
+  const isHandoff = reply.action?.toolName === 'transfer_to_human'
+  if (reply.intent === 'DAMAGED_ITEM') {
+    const isSettled =
+      isAskingAboutDamagePolicy(messages) ||
+      messages.some(({ text }) => HANDOFF_DONE_PATTERN.test(text))
+    return isSettled && !isHandoff
+      ? reply
+      : buildDamageReply(chatInput, reply.sentiment)
+  }
+  if (reply.intent === 'UNKNOWN') {
+    return isHandoff
+      ? reply
+      : buildRequiredHandoff(
+          chatInput,
+          'UNKNOWN',
+          NOT_COVERED_REASON,
+          reply.sentiment,
+        )
+  }
+  if (
+    (isHandoff && reply.intent !== 'OTHER') ||
+    (reply.action === null && claimsHandoff(reply.reply))
+  ) {
+    return resolveHandoff(reply, chatInput)
+  }
+  if (reply.action !== null) {
+    return reply
+  }
+
+  const approvesOpenedReturn =
+    reply.intent === 'RETURN' &&
+    OPENED_ITEM_PATTERN.test(latestText) &&
+    AGREEMENT_START_PATTERN.test(reply.reply)
+  const isFalse = claimsFalseOutcome(reply.reply, messages)
+  if (approvesOpenedReturn || (isFalse && reply.intent === 'RETURN')) {
+    return { ...reply, reply: COVERED_REPLIES.RETURN[reply.language] }
+  }
+  if (isFalse) {
+    return {
+      ...reply,
+      reply: NOTHING_CHANGED[reply.language],
+      answered: false,
+    }
+  }
+  if (
+    reply.intent === 'DISCOUNT' &&
+    settings.customInstructions === '' &&
+    PERCENT_OFF_PATTERN.test(reply.reply)
+  ) {
+    return { ...reply, reply: COVERED_REPLIES.DISCOUNT[reply.language] }
+  }
+  return reply
 }
 
 function extractModelText(value: unknown): string | null {
@@ -663,12 +904,121 @@ function extractModelText(value: unknown): string | null {
   return textParts.length > 0 ? textParts.join('').trim() : null
 }
 
-/** Returns the last response received, or null if no model could be reached. */
-async function requestGemini(
+type ModelResult =
+  | { reply: AgentReply }
+  | { error: ApiError['error']; status: number; isKeyRejected?: boolean }
+
+function modelError(code: string, message: string, status = 502): ModelResult {
+  return { error: { code, message }, status }
+}
+
+async function readProviderError(
+  response: Response,
+  apiKey: string,
+): Promise<ModelResult> {
+  if (response.status === 429) {
+    return modelError(
+      'PROVIDER_RATE_LIMITED',
+      'The free AI request limit was reached. Please try again later.',
+      429,
+    )
+  }
+
+  let details: ProviderErrorDetails
+  try {
+    details = getProviderErrorDetails(await response.json())
+  } catch {
+    details = { message: 'Provider returned a non-JSON error response.' }
+  }
+  console.error('Gemini API request failed', {
+    httpStatus: response.status,
+    providerStatus: details.status,
+    providerMessage: details.message
+      ?.split(apiKey)
+      .join('[REDACTED]')
+      .slice(0, 500),
+  })
+  return {
+    error: {
+      code: 'PROVIDER_ERROR',
+      message:
+        'The AI service returned an error. Check server configuration and try again.',
+    },
+    status: 502,
+    isKeyRejected: response.status === 401 || response.status === 403,
+  }
+}
+
+async function askModel(
+  model: string,
+  body: string,
   chatInput: ChatInput,
   apiKey: string,
   fetcher: typeof fetch,
-): Promise<Response | null> {
+  stop: AbortSignal,
+): Promise<ModelResult> {
+  let providerBody: unknown
+  try {
+    const response = await fetcher(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body,
+        signal: AbortSignal.any([stop, AbortSignal.timeout(MODEL_TIMEOUT_MS)]),
+      },
+    )
+    if (!response.ok) {
+      return await readProviderError(response, apiKey)
+    }
+    providerBody = await response.json()
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return modelError(
+        'INVALID_PROVIDER_RESPONSE',
+        'The AI service returned an unreadable response.',
+      )
+    }
+    if (!stop.aborted) {
+      console.error('Gemini model could not be reached', { model })
+    }
+    return modelError(
+      'PROVIDER_UNAVAILABLE',
+      'The AI service could not be reached. Please try again.',
+    )
+  }
+
+  const modelText = extractModelText(providerBody)
+  if (!modelText) {
+    return modelError(
+      'INVALID_PROVIDER_RESPONSE',
+      'The AI service did not return a usable response.',
+    )
+  }
+  let modelOutput: unknown
+  try {
+    modelOutput = JSON.parse(modelText)
+  } catch {
+    return modelError(
+      'INVALID_AGENT_OUTPUT',
+      'The AI response was not in the expected format.',
+    )
+  }
+  const reply = validateAgentReply(modelOutput, chatInput)
+  return reply
+    ? { reply }
+    : modelError('INVALID_AGENT_OUTPUT', 'The AI response failed validation.')
+}
+
+/** Returns the first usable reply, starting the backup if the first is slow. */
+async function requestReply(
+  chatInput: ChatInput,
+  apiKey: string,
+  fetcher: typeof fetch,
+): Promise<ModelResult> {
   const body = JSON.stringify({
     systemInstruction: {
       parts: [{ text: buildSystemInstruction(chatInput) }],
@@ -683,31 +1033,43 @@ async function requestGemini(
       maxOutputTokens: 1024,
     },
   })
+  const stop = new AbortController()
+  const ask = (model: string) =>
+    askModel(model, body, chatInput, apiKey, fetcher, stop.signal)
 
-  let lastResponse: Response | null = null
-  for (const model of GEMINI_MODELS) {
-    try {
-      const response = await fetcher(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body,
-          signal: AbortSignal.timeout(model.timeoutMs),
-        },
-      )
-      lastResponse = response
-      if (response.status !== 429 && response.status < 500) {
-        return response
-      }
-    } catch {
-      console.error('Gemini model could not be reached', { model: model.name })
-    }
+  let delayTimer: ReturnType<typeof setTimeout> | undefined
+  const first = ask(GEMINI_MODELS[0])
+  const early = await Promise.race([
+    first,
+    new Promise<null>((resolve) => {
+      delayTimer = setTimeout(() => resolve(null), BACKUP_DELAY_MS)
+    }),
+  ])
+  clearTimeout(delayTimer)
+  // Another model cannot help when the key itself is refused.
+  if (early && ('reply' in early || early.isKeyRejected)) {
+    return early
   }
-  return lastResponse
+
+  const backup = ask(GEMINI_MODELS[1])
+  const winner = await Promise.any(
+    [first, backup].map(async (attempt) => {
+      const result = await attempt
+      if (!('reply' in result)) {
+        throw new Error('No usable reply from this model')
+      }
+      return result
+    }),
+  ).catch(() => null)
+  stop.abort()
+  if (winner) {
+    return winner
+  }
+  const [firstResult, backupResult] = await Promise.all([first, backup])
+  return 'error' in backupResult &&
+    backupResult.error.code === 'PROVIDER_UNAVAILABLE'
+    ? firstResult
+    : backupResult
 }
 
 export async function handleChatRequest(
@@ -776,9 +1138,9 @@ export async function handleChatRequest(
     )
   }
 
-  const immediateHandoff = getImmediateHandoff(chatInput)
-  if (immediateHandoff) {
-    return jsonResponse({ success: true, data: immediateHandoff })
+  const immediateReply = getImmediateReply(chatInput)
+  if (immediateReply) {
+    return jsonResponse({ success: true, data: immediateReply })
   }
 
   const apiKey = dependencies.apiKey?.trim()
@@ -796,170 +1158,12 @@ export async function handleChatRequest(
     )
   }
 
-  const providerResponse = await requestGemini(
+  const result = await requestReply(
     chatInput,
     apiKey,
     dependencies.fetcher ?? globalThis.fetch,
   )
-  if (!providerResponse) {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'PROVIDER_UNAVAILABLE',
-          message: 'The AI service could not be reached. Please try again.',
-        },
-      },
-      502,
-    )
-  }
-
-  if (providerResponse.status === 429) {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'PROVIDER_RATE_LIMITED',
-          message:
-            'The free AI request limit was reached. Please try again later.',
-        },
-      },
-      429,
-    )
-  }
-
-  if (!providerResponse.ok) {
-    let providerError: ProviderErrorDetails
-    try {
-      providerError = getProviderErrorDetails(await providerResponse.json())
-    } catch {
-      providerError = { message: 'Provider returned a non-JSON error response.' }
-    }
-
-    const providerMessage = providerError.message
-      ?.split(apiKey)
-      .join('[REDACTED]')
-      .slice(0, 500)
-
-    console.error('Gemini API request failed', {
-      httpStatus: providerResponse.status,
-      providerStatus: providerError.status,
-      providerMessage,
-    })
-
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'PROVIDER_ERROR',
-          message:
-            'The AI service returned an error. Check server configuration and try again.',
-        },
-      },
-      502,
-    )
-  }
-
-  let providerBody: unknown
-  try {
-    providerBody = await providerResponse.json()
-  } catch {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'INVALID_PROVIDER_RESPONSE',
-          message: 'The AI service returned an unreadable response.',
-        },
-      },
-      502,
-    )
-  }
-
-  const modelText = extractModelText(providerBody)
-  if (!modelText) {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'INVALID_PROVIDER_RESPONSE',
-          message: 'The AI service did not return a usable response.',
-        },
-      },
-      502,
-    )
-  }
-
-  let modelOutput: unknown
-  try {
-    modelOutput = JSON.parse(modelText)
-  } catch {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'INVALID_AGENT_OUTPUT',
-          message: 'The AI response was not in the expected format.',
-        },
-      },
-      502,
-    )
-  }
-
-  let agentReply = validateAgentReply(modelOutput, chatInput)
-  if (!agentReply) {
-    return jsonResponse(
-      {
-        success: false,
-        error: {
-          code: 'INVALID_AGENT_OUTPUT',
-          message: 'The AI response failed validation.',
-        },
-      },
-      502,
-    )
-  }
-
-  // Discounts are covered by policy, so keep the answer if it is mislabelled.
-  if (
-    agentReply.intent === 'UNKNOWN' &&
-    agentReply.action === null &&
-    DISCOUNT_PATTERN.test(chatInput.messages.at(-1)?.text ?? '')
-  ) {
-    agentReply = { ...agentReply, intent: 'DISCOUNT' }
-  }
-
-  // A single stray word is not a question to hand over; ask for it again.
-  if (
-    agentReply.intent === 'UNKNOWN' &&
-    toWords(chatInput.messages.at(-1)?.text ?? '').length <= 1
-  ) {
-    agentReply = {
-      ...agentReply,
-      reply: PLEASE_REPEAT[agentReply.language],
-      intent: 'OTHER',
-      action: null,
-    }
-  }
-
-  if (
-    (agentReply.intent === 'DAMAGED_ITEM' &&
-      !isAskingAboutDamagePolicy(chatInput.messages) &&
-      agentReply.action?.toolName !== 'transfer_to_human') ||
-    (agentReply.intent === 'UNKNOWN' &&
-      agentReply.action?.toolName !== 'transfer_to_human')
-  ) {
-    const reason =
-      agentReply.intent === 'DAMAGED_ITEM'
-        ? 'Customer reported a damaged or defective product.'
-        : NOT_COVERED_REASON
-    agentReply = buildRequiredHandoff(
-      chatInput,
-      agentReply.intent,
-      reason,
-      agentReply.sentiment,
-    )
-  }
-
-  return jsonResponse({ success: true, data: agentReply })
+  return 'reply' in result
+    ? jsonResponse({ success: true, data: enforceRules(result.reply, chatInput) })
+    : jsonResponse({ success: false, error: result.error }, result.status)
 }

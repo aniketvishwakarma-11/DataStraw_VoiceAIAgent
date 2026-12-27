@@ -227,3 +227,54 @@ test('keeps the recorded end time after a reply that finishes during hangup', ()
 
   assert.equal(completed.endedAt, replyTime)
 })
+
+const turn = (intent, extra = {}) => ({
+  intent,
+  toolUsed: null,
+  customerVerified: false,
+  resolved: false,
+  ...extra,
+})
+const handoffRecord = {
+  customerName: 'Ananya Patel',
+  orderId: 'ORD-103',
+  reason: 'Customer reported a damaged or defective product.',
+  summary: 'Bottle arrived broken.',
+  createdAt: startTime,
+}
+
+test('small talk and side questions do not replace the reason for the call', () => {
+  let record = applyCallActionMetadata(
+    createDraft(),
+    turn('CANCEL_ORDER', { toolUsed: 'cancel_order', resolved: true }),
+    null,
+  )
+  record = applyCallActionMetadata(record, turn('OTHER'), null)
+  record = applyCallActionMetadata(record, turn('SHIPPING', { resolved: true }), null)
+  assert.equal(record.customerIntent, 'CANCEL_ORDER')
+  assert.equal(record.resolutionStatus, 'RESOLVED')
+})
+
+test('a handoff stays open and keeps its details for the manager', () => {
+  let record = applyCallActionMetadata(
+    createDraft(),
+    turn('DAMAGED_ITEM', { toolUsed: 'transfer_to_human' }),
+    handoffRecord,
+  )
+  record = applyCallActionMetadata(record, turn('SHIPPING', { resolved: true }), null)
+  assert.equal(record.resolutionStatus, 'HANDED_OFF')
+  assert.equal(record.customerIntent, 'DAMAGED_ITEM')
+  assert.deepEqual(record.handoff, handoffRecord)
+})
+
+test('a side answer does not settle an open order request, keeping the order does', () => {
+  const open = applyCallActionMetadata(
+    createDraft(),
+    turn('CANCEL_ORDER', { toolUsed: 'get_order_details' }),
+    null,
+  )
+  const side = applyCallActionMetadata(open, turn('SHIPPING', { resolved: true }), null)
+  const declined = applyCallActionMetadata(open, turn('CANCEL_ORDER', { resolved: true }), null)
+  assert.equal(side.resolutionStatus, 'UNRESOLVED')
+  assert.equal(declined.resolutionStatus, 'RESOLVED')
+})

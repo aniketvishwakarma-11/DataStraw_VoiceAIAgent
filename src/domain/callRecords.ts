@@ -67,9 +67,14 @@ export function applyCallActionMetadata(
     metadata.toolUsed && !record.toolsUsed.includes(metadata.toolUsed)
       ? [...record.toolsUsed, metadata.toolUsed]
       : record.toolsUsed
-  const resolutionStatus = handoff
+  const usedTool = metadata.toolUsed !== null
+  const isSameTopic = metadata.intent === record.customerIntent
+  // A handoff stays open for the manager whatever is discussed after it, and
+  // a side question does not settle an order request that is still open.
+  const resolutionStatus = handoff || record.handedOffToHuman
     ? 'HANDED_OFF'
-    : metadata.resolved
+    : metadata.resolved &&
+        (usedTool || isSameTopic || record.resolutionStatus !== 'UNRESOLVED')
       ? 'RESOLVED'
       : metadata.toolUsed
         ? 'UNRESOLVED'
@@ -80,19 +85,35 @@ export function applyCallActionMetadata(
   return {
     ...record,
     ...(orderId ? { orderId } : {}),
-    customerIntent:
-      metadata.intent === 'UNKNOWN' ? record.customerIntent : metadata.intent,
+    customerIntent: chooseIntent(record, metadata),
     customerVerified:
       record.customerVerified || metadata.customerVerified,
     resolutionStatus,
     toolsUsed,
     handedOffToHuman: record.handedOffToHuman || handoff !== null,
+    ...(handoff ? { handoff } : {}),
     language: metadata.language ?? record.language,
     customerSentiment:
       metadata.sentiment && metadata.sentiment !== 'UNKNOWN'
         ? metadata.sentiment
         : record.customerSentiment,
   }
+}
+
+/** The reason for the call: small talk never replaces it, a tool turn wins. */
+function chooseIntent(
+  record: CallRecord,
+  { intent, toolUsed }: ChatActionMetadata,
+): CallRecord['customerIntent'] {
+  if (intent === 'UNKNOWN') {
+    return record.customerIntent
+  }
+  if (record.customerIntent === 'UNKNOWN' || record.customerIntent === 'OTHER') {
+    return intent
+  }
+  const isWeaker =
+    intent === 'OTHER' || (toolUsed === null && record.toolsUsed.length > 0)
+  return isWeaker ? record.customerIntent : intent
 }
 
 export function finalizeCallRecord(

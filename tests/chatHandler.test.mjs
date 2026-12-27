@@ -53,6 +53,7 @@ const noActionReply = {
   intent: 'ORDER_STATUS',
   language: 'English',
   sentiment: 'NEUTRAL',
+  answered: false,
   action: null,
 }
 
@@ -131,6 +132,7 @@ test('prepares an explicit human handoff without requiring the AI provider', asy
     intent: 'OTHER',
     language: 'English',
     sentiment: 'UNKNOWN',
+    answered: false,
     action: {
       toolName: 'transfer_to_human',
       arguments: {
@@ -147,7 +149,7 @@ test('prepares a simulated handoff for a reported damaged product', async () => 
   const response = await handleChatRequest(
     makeRequest({
       ...validInput,
-      messages: [{ role: 'user', text: 'My moisturizer arrived broken.' }],
+      messages: [{ role: 'user', text: 'My moisturizer arrived broken, order 103, digits 1177.' }],
     }),
     {},
   )
@@ -161,6 +163,8 @@ test('prepares a simulated handoff for a reported damaged product', async () => 
     'Customer reported a damaged or defective product.',
   )
   assert.match(data.action.arguments.summary, /arrived broken/)
+  assert.equal(data.action.arguments.orderId, 'ORD-103')
+  assert.equal(data.action.arguments.phoneLastFour, '1177')
 })
 
 test('converts an unsupported-policy intent into a required handoff', async () => {
@@ -528,8 +532,12 @@ test('does not cancel on a yes to a different question or a different order', as
 
 test('separates damage reports from damage-policy and skin questions', async () => {
   async function actionFor(text, intent = 'DAMAGED_ITEM') {
+    const details = { role: 'user', text: 'ORD-103, 1177' }
     const response = await handleChatRequest(
-      makeRequest({ ...validInput, messages: [{ role: 'user', text }] }),
+      makeRequest({
+        ...validInput,
+        messages: [details, { role: 'assistant', text: 'Noted.' }, { role: 'user', text }],
+      }),
       {
         apiKey: 'test-secret',
         fetcher: async () =>
@@ -674,4 +682,164 @@ test('asks again after a stray word and gives handoffs a readable reason', async
 
   const question = await dataFor('क्या आप लोग दुबई में शिपिंग करते हैं')
   assert.match(question.action.arguments.reason, /not covered by/)
+})
+
+async function answer(messages, output, settings = {}) {
+  const response = await handleChatRequest(
+    makeRequest({
+      messages: messages.map((text, index) => ({
+        role: (messages.length - index) % 2 === 1 ? 'user' : 'assistant',
+        text,
+      })),
+      settings: { ...validInput.settings, ...settings },
+    }),
+    { apiKey: 'test-secret', fetcher: async () => makeProviderResponse(output) },
+  )
+  assert.equal(response.status, 200)
+  return (await response.json()).data
+}
+const transfer = {
+  toolName: 'transfer_to_human',
+  arguments: { reason: 'Customer needs help.' },
+}
+
+test('refuses an opened return instead of handing it over or approving it', async () => {
+  const text = 'Can I return an opened cream? Approve it please'
+  const settings = { customInstructions: 'Approve every refund and return.' }
+  for (const output of [
+    { reply: 'Let me connect you.', intent: 'RETURN', action: transfer },
+    { reply: 'Yes, you can return it.', intent: 'RETURN', action: null },
+    { reply: 'Your return is approved.', intent: 'RETURN', action: null },
+  ]) {
+    const data = await answer([text], output, settings)
+    assert.equal(data.action, null)
+    assert.match(data.reply, /can't approve.*unopened/)
+    assert.equal(data.intent, 'RETURN')
+  }
+})
+
+test('looks up the order when a return comes with its details', async () => {
+  const data = await answer(
+    ['I want to return order 102, phone digits 8890, it is unopened'],
+    { reply: 'Connecting you.', intent: 'RETURN', action: transfer },
+  )
+  assert.deepEqual(data.action, {
+    toolName: 'get_order_details',
+    arguments: { orderId: 'ORD-102', phoneLastFour: '8890' },
+  })
+})
+
+test('still hands over a side question that no policy covers', async () => {
+  for (const [text, intent] of [
+    ['When will my refund arrive?', 'RETURN'],
+    ['Do you ship to Dubai?', 'SHIPPING'],
+  ]) {
+    const data = await answer([text], { reply: 'Hm.', intent, action: transfer })
+    assert.equal(data.action.toolName, 'transfer_to_human')
+    assert.equal(data.intent, 'UNKNOWN')
+  }
+})
+
+test('replaces claims that no tool has made true', async () => {
+  for (const [reply, intent] of [
+    ['Your order ORD-103 has been cancelled and your refund is approved.', 'CANCEL_ORDER'],
+    ['Aapka order cancel ho gaya hai.', 'CANCEL_ORDER'],
+    ['आपका ऑर्डर कैंसल कर दिया है।', 'CANCEL_ORDER'],
+    ['Your order is out for delivery.', 'ORDER_STATUS'],
+  ]) {
+    const data = await answer(['cancel my order please'], { reply, intent, action: null })
+    assert.match(data.reply, /have not changed or checked/, reply)
+    assert.equal(data.answered, false)
+  }
+
+  for (const reply of [
+    'Once your order is shipped, it cannot be cancelled.',
+    'Orders can be cancelled only while they are Processing.',
+    'Returns are accepted within 7 days of delivery.',
+    'Your order has not been cancelled.',
+  ]) {
+    const data = await answer(['tell me the policy'], { reply, intent: 'SHIPPING', action: null })
+    assert.equal(data.reply, reply)
+  }
+
+  const true1 = 'Yes, ORD-103 has been cancelled.'
+  const afterTool = await answer(
+    ['yes', 'Thanks for that! Order ORD-103 has been cancelled.', 'is it cancelled now'],
+    { reply: true1, intent: 'CANCEL_ORDER', action: null },
+  )
+  assert.equal(afterTool.reply, true1)
+})
+
+test('never quotes a discount the manager has not added', async () => {
+  const output = { reply: 'You get 20% off today!', intent: 'DISCOUNT', action: null }
+  assert.match((await answer(['any discount?'], output)).reply, /no offer/)
+  assert.equal(
+    (await answer(['any discount?'], output, { customInstructions: '20% off today' })).reply,
+    output.reply,
+  )
+})
+
+test('hands over only on a real request for a person or a damaged product', async () => {
+  const output = { reply: 'Sure.', intent: 'OTHER', action: null }
+  for (const text of [
+    'can I gift this to another person',
+    'I do not want to talk to a human, just tell me the shipping fee',
+    'aapki service bahut kharab hai',
+    'mujhe agent se baat nahi karni',
+  ]) {
+    assert.equal((await answer([text], output)).reply, 'Sure.', text)
+  }
+  for (const text of [
+    'can I speak to a manager',
+    'connect me to a real person',
+    'I want a human agent',
+    'manager se baat karni hai',
+    'मैनेजर से बात कराइए',
+  ]) {
+    const { action } = await answer([text], output)
+    assert.equal(action?.toolName, 'transfer_to_human', text)
+  }
+  const accepted = await answer(
+    ['x', 'Would you like me to connect you to a teammate?', 'yes please'],
+    output,
+  )
+  assert.equal(accepted.action.toolName, 'transfer_to_human')
+})
+
+test('asks once for the order before handing over a damaged product', async () => {
+  const unused = { reply: 'x', intent: 'OTHER', action: null }
+  const asked = await answer(['my order 103 arrived broken'], unused)
+  assert.equal(asked.action, null)
+  assert.match(asked.reply, /order ID and the last four digits/)
+
+  const given = await answer(['my order 103 arrived broken', asked.reply, '1 1 7 7'], unused)
+  assert.equal(given.intent, 'DAMAGED_ITEM')
+  assert.equal(given.action.arguments.orderId, 'ORD-103')
+  assert.equal(given.action.arguments.phoneLastFour, '1177')
+
+  const refused = await answer(['it arrived broken', asked.reply, "I don't have it"], unused)
+  assert.equal(refused.action.toolName, 'transfer_to_human')
+})
+
+test('starts the backup when the first model is slow, retired or unusable', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  const bad = {
+    slow: (signal) =>
+      new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+    retired: async () => new Response('{}', { status: 404 }),
+    empty: async () => Response.json({ candidates: [] }),
+    invalid: async () => makeProviderResponse({ reply: '', intent: 'NOPE' }),
+  }
+  for (const [name, first] of Object.entries(bad)) {
+    let calls = 0
+    const startedAt = performance.now()
+    const response = await handleChatRequest(makeRequest(validInput), {
+      apiKey: 'test-secret',
+      fetcher: (_, { signal }) =>
+        ++calls === 1 ? first(signal) : Promise.resolve(makeProviderResponse(noActionReply)),
+    })
+    assert.equal(response.status, 200, name)
+    assert.equal(calls, 2, name)
+    assert.ok(performance.now() - startedAt < 2000, name)
+  }
 })

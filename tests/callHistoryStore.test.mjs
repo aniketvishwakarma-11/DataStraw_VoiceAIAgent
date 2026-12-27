@@ -141,3 +141,19 @@ test('reports storage read, write, and unavailable errors explicitly', () => {
     'STORAGE_UNAVAILABLE',
   )
 })
+
+test('keeps handoff details and rejects a malformed handoff', () => {
+  const storage = createStorage()
+  const handoff = {
+    orderId: 'ORD-103',
+    reason: 'Damaged product.',
+    summary: 'Bottle arrived broken.',
+    createdAt: '2026-01-01T00:00:05.000Z',
+  }
+  const record = { ...createCallRecord(1), handedOffToHuman: true, handoff }
+  assert.equal(persistCallHistory([record], storage).success, true)
+  assert.deepEqual(loadCallHistory(storage).records[0].handoff, handoff)
+
+  const malformed = { ...record, handoff: { reason: 5 } }
+  assert.equal(persistCallHistory([malformed], storage).success, false)
+})

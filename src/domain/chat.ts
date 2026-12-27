@@ -57,6 +57,7 @@ export type ProposedAction =
       arguments: {
         customerName?: string
         orderId?: string
+        phoneLastFour?: string
         reason: string
         summary: string
       }
@@ -67,5 +68,7 @@ export interface AgentReply {
   intent: CustomerIntent
   language: ReplyLanguage
   sentiment: CustomerSentiment
+  /** False when the reply only asks for something or could not help. */
+  answered: boolean
   action: ProposedAction | null
 }

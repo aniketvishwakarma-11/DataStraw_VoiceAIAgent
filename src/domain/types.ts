@@ -16,6 +16,7 @@ export interface Order {
   paymentMethod: PaymentMethod
   status: OrderStatus
   notes: string
+  daysSinceDelivery?: number
 }
 
 export type TranscriptSpeaker = 'customer' | 'aria'
@@ -130,6 +131,7 @@ export interface CallRecord {
   resolutionStatus: ResolutionStatus
   toolsUsed: ToolName[]
   handedOffToHuman: boolean
+  handoff?: HandoffRecord
   language: CallLanguage
   customerSentiment: CustomerSentiment
   voiceSettings: VoiceSettings

@@ -11,6 +11,7 @@ import {
   DEFAULT_REPLY_STYLE,
   handoffReply,
   orderDetailsReply,
+  returnReply,
   toolErrorReply,
 } from './replies.ts'
 import type { ReplyStyle } from './replies.ts'
@@ -41,20 +42,13 @@ export interface ChatActionResult {
   callMetadata: ChatActionMetadata
 }
 
-function isDirectReplyResolved(
-  intent: CustomerIntent,
-  reply: string,
-): boolean {
-  if (
-    intent === 'ORDER_STATUS' ||
-    intent === 'CANCEL_ORDER' ||
-    intent === 'OTHER' ||
-    intent === 'UNKNOWN' ||
-    /[?？]\s*$/u.test(reply.trim())
-  ) {
-    return false
-  }
-  return true
+function isDirectReplyResolved({ intent, answered }: AgentReply): boolean {
+  return (
+    answered &&
+    intent !== 'ORDER_STATUS' &&
+    intent !== 'OTHER' &&
+    intent !== 'UNKNOWN'
+  )
 }
 
 function copyOrders(orders: readonly Order[]): Order[] {
@@ -125,7 +119,9 @@ export function executeChatAction(
       }
 
       return unchangedActionResult(
-        orderDetailsReply(order, style),
+        intent === 'RETURN'
+          ? returnReply(order, style)
+          : orderDetailsReply(order, style),
         orders,
         {
           intent,
@@ -162,20 +158,25 @@ export function executeChatAction(
       }
     }
     case 'transfer_to_human': {
-      // Only name the customer once this conversation has verified their order.
-      const verifiedOrder = orders.find((order) => order.id === verifiedOrderId)
+      // Only name the customer once their order ID and digits have matched.
+      const { phoneLastFour, ...handoff } = action.arguments
+      const lookup = phoneLastFour
+        ? get_order_details({ orderId: handoff.orderId, phoneLastFour }, orders)
+        : null
+      const verifiedOrder = lookup?.success
+        ? lookup.data
+        : orders.find((order) => order.id === verifiedOrderId)
       const isAboutVerifiedOrder =
         verifiedOrder !== undefined &&
-        (action.arguments.orderId === undefined ||
-          action.arguments.orderId === verifiedOrder.id)
+        (handoff.orderId === undefined || handoff.orderId === verifiedOrder.id)
       const result = transfer_to_human(
         isAboutVerifiedOrder
           ? {
-              ...action.arguments,
+              ...handoff,
               customerName: verifiedOrder.customerName,
               orderId: verifiedOrder.id,
             }
-          : action.arguments,
+          : handoff,
       )
       if (!result.success) {
         return unchangedActionResult(toolErrorReply(result.error.code, style), orders, {
@@ -202,7 +203,7 @@ export function executeChatAction(
           intent,
           toolUsed: 'transfer_to_human',
           ...(result.data.orderId ? { orderId: result.data.orderId } : {}),
-          customerVerified: false,
+          customerVerified: isAboutVerifiedOrder,
           resolved: false,
         },
       }
@@ -227,7 +228,7 @@ export function replyToAgentMessage(
         intent: agentReply.intent,
         toolUsed: null,
         customerVerified: false,
-        resolved: isDirectReplyResolved(agentReply.intent, agentReply.reply),
+        resolved: isDirectReplyResolved(agentReply),
         language,
         sentiment,
       },

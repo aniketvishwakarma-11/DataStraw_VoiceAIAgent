@@ -4,6 +4,7 @@ import type {
   CallLanguage,
   CustomerIntent,
   CustomerSentiment,
+  HandoffRecord,
   ResolutionStatus,
   ToolName,
 } from '../domain/types.ts'
@@ -54,6 +55,7 @@ const CALL_RECORD_KEYS = [
   'resolutionStatus',
   'toolsUsed',
   'handedOffToHuman',
+  'handoff',
   'language',
   'customerSentiment',
   'voiceSettings',
@@ -166,11 +168,28 @@ function isTranscriptEntry(value: unknown): value is CallTranscriptEntry {
   )
 }
 
+function isHandoffRecord(value: unknown): value is HandoffRecord {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) =>
+      ['customerName', 'orderId', 'reason', 'summary', 'createdAt'].includes(key),
+    ) &&
+    (value.customerName === undefined ||
+      typeof value.customerName === 'string') &&
+    (value.orderId === undefined || typeof value.orderId === 'string') &&
+    typeof value.reason === 'string' &&
+    typeof value.summary === 'string' &&
+    isTimestamp(value.createdAt)
+  )
+}
+
 function isCompletedCallRecord(value: unknown): value is CallRecord {
   if (
     !isRecord(value) ||
     !Object.keys(value).every((key) => CALL_RECORD_KEYS.includes(key)) ||
-    !CALL_RECORD_KEYS.filter((key) => key !== 'orderId').every((key) =>
+    !CALL_RECORD_KEYS.filter(
+      (key) => key !== 'orderId' && key !== 'handoff',
+    ).every((key) =>
       Object.keys(value).includes(key),
     )
   ) {
@@ -194,6 +213,7 @@ function isCompletedCallRecord(value: unknown): value is CallRecord {
     !toolsUsed.every((tool) => isOneOf(tool, TOOL_NAMES)) ||
     new Set(toolsUsed).size !== toolsUsed.length ||
     typeof value.handedOffToHuman !== 'boolean' ||
+    (value.handoff !== undefined && !isHandoffRecord(value.handoff)) ||
     !isOneOf(value.language, CALL_LANGUAGES) ||
     !isOneOf(value.customerSentiment, CUSTOMER_SENTIMENTS) ||
     !isVoiceSettings(value.voiceSettings) ||
