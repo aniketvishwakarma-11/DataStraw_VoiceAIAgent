@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isClearYes } from '../src/domain/cancellationConfirmation.ts'
-import { resolveReplyLanguage } from '../src/domain/language.ts'
+import { isClearlyEnglish, resolveReplyLanguage } from '../src/domain/language.ts'
 
 test('accepts clear agreement in English, Hindi and Hinglish', () => {
   for (const text of [
@@ -55,4 +55,13 @@ test('uses the manager language, or the latest clear customer language', () => {
     'English',
   )
   assert.equal(resolveReplyLanguage('Auto-detect', []), 'English')
+})
+
+test('spots plain English without claiming Hinglish or bare details', () => {
+  for (const text of ['any discount?', 'Where is my order', 'Do you have offers']) {
+    assert.equal(isClearlyEnglish(text), true, text)
+  }
+  for (const text of ['mera order kahan hai', 'order cancel karwana', 'ORD-103 1177', 'डिस्काउंट']) {
+    assert.equal(isClearlyEnglish(text), false, text)
+  }
 })

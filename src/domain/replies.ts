@@ -218,6 +218,13 @@ export function toolErrorReply(code: ToolErrorCode, style: ReplyStyle): string {
   })
 }
 
+export const PLEASE_REPEAT: Record<ReplyLanguage, string> = {
+  English: "Sorry, I didn't catch that. Could you say your full question again?",
+  Hindi: 'माफ़ कीजिए, मैं समझ नहीं पाई। क्या आप अपना पूरा सवाल फिर से बता सकते हैं?',
+  Hinglish:
+    'Sorry, main samajh nahi payi. Kya aap apna poora sawaal phir se bata sakte hain?',
+}
+
 export const GREETINGS: Record<ReplyLanguage, string> = {
   English: "Hi, I'm Aria from Aura Skincare. How can I help you today?",
   Hindi: 'नमस्ते, मैं ऑरा स्किनकेयर से आरिया बोल रही हूँ। मैं आपकी क्या मदद कर सकती हूँ?',

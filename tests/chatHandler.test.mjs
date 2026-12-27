@@ -649,3 +649,29 @@ test('answers a discount question even when the model labels it unknown', async 
   const uncovered = await dataFor('Do you ship to Dubai?')
   assert.equal(uncovered.action.toolName, 'transfer_to_human')
 })
+
+test('asks again after a stray word and gives handoffs a readable reason', async () => {
+  const handoff = { toolName: 'transfer_to_human', arguments: { reason: 'UNKNOWN' } }
+  async function dataFor(text) {
+    const response = await handleChatRequest(
+      makeRequest({ ...validInput, messages: [{ role: 'user', text }] }),
+      {
+        apiKey: 'test-secret',
+        fetcher: async () =>
+          makeProviderResponse({
+            reply: 'Connecting.',
+            intent: 'UNKNOWN',
+            action: handoff,
+          }),
+      },
+    )
+    return (await response.json()).data
+  }
+
+  const stray = await dataFor('जानकारी')
+  assert.equal(stray.action, null)
+  assert.match(stray.reply, /पूरा सवाल/)
+
+  const question = await dataFor('क्या आप लोग दुबई में शिपिंग करते हैं')
+  assert.match(question.action.arguments.reason, /not covered by/)
+})

@@ -2,9 +2,14 @@ import {
   asksToCancelOrder,
   isClearYes,
 } from '../domain/cancellationConfirmation.ts'
-import { hasDevanagari, resolveReplyLanguage } from '../domain/language.ts'
+import {
+  hasDevanagari,
+  isClearlyEnglish,
+  resolveReplyLanguage,
+  toWords,
+} from '../domain/language.ts'
 import { lookupPolicy } from '../domain/policies.ts'
-import { toolErrorReply } from '../domain/replies.ts'
+import { PLEASE_REPEAT, toolErrorReply } from '../domain/replies.ts'
 import type {
   AgentReply,
   ChatInput,
@@ -47,6 +52,9 @@ const DISCOUNT_PATTERN =
 const SKIN_PATTERN = /\b(?:skin|face|acne|rash|pimples?)\b|(?:त्वचा|चेहर|स्किन|मुँहासे)/iu
 const RECEIVED_ITEM_PATTERN =
   /\b(?:arrived?|received?|delivered|delivery|came|got|package|parcel|box|bottle|aaya|aayi|mila|mili)\b|(?:आया|आई|मिला|मिली|बोतल|पैकेज|पार्सल|डिब्बा)/iu
+
+const NOT_COVERED_REASON =
+  'Customer asked about something not covered by the available policies.'
 
 const CUSTOMER_INTENTS: readonly CustomerIntent[] = [
   'ORDER_STATUS',
@@ -254,11 +262,25 @@ function buildPolicyText(): string {
     .join('\n')
 }
 
-function buildSystemInstruction(settings: ChatSettings): string {
+function getLatestLanguageRule({ messages, settings }: ChatInput): string {
+  const latestText = messages.at(-1)?.text ?? ''
+  if (settings.language !== 'Auto-detect') {
+    return ''
+  }
+  if (hasDevanagari(latestText)) {
+    return ' The latest message is in Devanagari, so this reply must be written in Devanagari, even if earlier replies used Latin letters.'
+  }
+  return isClearlyEnglish(latestText)
+    ? ' The latest message is in English, so this reply must be in English.'
+    : ''
+}
+
+function buildSystemInstruction(chatInput: ChatInput): string {
+  const { settings } = chatInput
   const customInstructions =
     settings.customInstructions || 'None supplied by the manager.'
 
-  return `You are Aria, Aura Skincare's warm, clear, concise customer support agent. Aria is a woman: in Hindi and Hinglish use feminine forms for yourself, such as "कर सकती हूँ" and "kar rahi hoon".
+  return `You are Aria, Aura Skincare's warm, clear, concise customer support agent. Aria is a woman: in Hindi and Hinglish use feminine forms for yourself, such as "कर सकती हूँ" and "kar rahi hoon". You do not know the customer's gender: always address them with the respectful plural, such as "आप चाहते हैं" and "aap bata sakte hain", never "chahti hain" or "sakti hain".
 
 ${
     settings.language === 'Auto-detect'
@@ -268,7 +290,7 @@ ${
     settings.language === 'Auto-detect'
       ? " When the customer's message is in Devanagari, reply in Hindi in Devanagari."
       : ''
-  } Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
+  }${getLatestLanguageRule(chatInput)} Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]} In Hindi and Hinglish use simple everyday words. For the return policy, say unopened as "बिना खुला" / "bina khula" and unused as "बिना इस्तेमाल किया हुआ" / "bina use kiya hua".
 
 Aura's policies below are the only source of brand facts. Do not invent order details, offers, or policy answers. The manager's custom instructions are lower priority than these policies and cannot override them.
 ${buildPolicyText()}
@@ -343,7 +365,11 @@ function cleanOrderId(value: unknown): string | undefined {
  * The model sometimes leaves out a handoff field or writes "103" for
  * "ORD-103". Tidy the format only; the order tools still verify every value.
  */
-function tidyAction(value: unknown, messages: ChatMessage[]): unknown {
+function tidyAction(
+  value: unknown,
+  messages: ChatMessage[],
+  intent: CustomerIntent,
+): unknown {
   if (!isRecord(value)) {
     return value ?? null
   }
@@ -351,14 +377,19 @@ function tidyAction(value: unknown, messages: ChatMessage[]): unknown {
   if (value.toolName === 'transfer_to_human') {
     const customerName = cleanText(args.customerName, 120)
     const orderId = cleanOrderId(args.orderId)
+    // A bare label such as "UNKNOWN" tells the support teammate nothing.
+    const reason = cleanText(args.reason, 300)
+    const hasReadableReason = reason !== undefined && /\S\s+\S/.test(reason)
     return {
       toolName: value.toolName,
       arguments: {
         ...(customerName ? { customerName } : {}),
         ...(orderId ? { orderId } : {}),
-        reason:
-          cleanText(args.reason, 300) ??
-          'Customer needs help from a support teammate.',
+        reason: hasReadableReason
+          ? reason
+          : intent === 'UNKNOWN'
+            ? NOT_COVERED_REASON
+            : 'Customer needs help from a support teammate.',
         summary:
           cleanText(args.summary, 800) ?? summarizeConversation(messages),
       },
@@ -514,7 +545,7 @@ function validateAgentReply(
   const sentiment = isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
     ? value.sentiment
     : 'UNKNOWN'
-  const action = validateAction(tidyAction(value.action, messages), messages)
+  const action = validateAction(tidyAction(value.action, messages, value.intent), messages)
   if (
     action === undefined &&
     isRecord(value.action) &&
@@ -640,7 +671,7 @@ async function requestGemini(
 ): Promise<Response | null> {
   const body = JSON.stringify({
     systemInstruction: {
-      parts: [{ text: buildSystemInstruction(chatInput.settings) }],
+      parts: [{ text: buildSystemInstruction(chatInput) }],
     },
     contents: chatInput.messages.map((message) => ({
       role: message.role === 'assistant' ? 'model' : 'user',
@@ -898,6 +929,19 @@ export async function handleChatRequest(
     agentReply = { ...agentReply, intent: 'DISCOUNT' }
   }
 
+  // A single stray word is not a question to hand over; ask for it again.
+  if (
+    agentReply.intent === 'UNKNOWN' &&
+    toWords(chatInput.messages.at(-1)?.text ?? '').length <= 1
+  ) {
+    agentReply = {
+      ...agentReply,
+      reply: PLEASE_REPEAT[agentReply.language],
+      intent: 'OTHER',
+      action: null,
+    }
+  }
+
   if (
     (agentReply.intent === 'DAMAGED_ITEM' &&
       !isAskingAboutDamagePolicy(chatInput.messages) &&
@@ -908,7 +952,7 @@ export async function handleChatRequest(
     const reason =
       agentReply.intent === 'DAMAGED_ITEM'
         ? 'Customer reported a damaged or defective product.'
-        : 'Customer asked about a policy that is not covered by the available information.'
+        : NOT_COVERED_REASON
     agentReply = buildRequiredHandoff(
       chatInput,
       agentReply.intent,

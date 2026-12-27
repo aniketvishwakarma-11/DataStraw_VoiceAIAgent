@@ -39,6 +39,20 @@ function detectTextLanguage(text: string): ReplyLanguage | null {
   return words.filter((word) => word !== 'ord').length >= 2 ? 'English' : null
 }
 
+const ENGLISH_WORDS = new Set([
+  'a', 'an', 'any', 'are', 'can', 'could', 'did', 'do', 'does', 'have', 'how',
+  'i', 'is', 'it', 'my', 'of', 'the', 'there', 'what', 'when', 'where',
+  'which', 'why', 'will', 'with', 'would', 'you', 'your',
+])
+
+/** True only for plain English; "mera order cancel" and "ORD-103" are not. */
+export function isClearlyEnglish(text: string): boolean {
+  return (
+    detectTextLanguage(text) === 'English' &&
+    toWords(text).some((word) => ENGLISH_WORDS.has(word))
+  )
+}
+
 /** The manager's fixed choice wins; otherwise use the latest clear customer turn. */
 export function resolveReplyLanguage(
   preference: VoiceLanguagePreference | 'Unknown',
