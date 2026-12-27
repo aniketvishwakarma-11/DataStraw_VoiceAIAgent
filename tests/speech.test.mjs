@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { SAMPLE_ORDERS } from '../src/data/sampleOrders.ts'
+import { isClearYes } from '../src/domain/cancellationConfirmation.ts'
+import { confirmCancellationReply } from '../src/domain/replies.ts'
 import {
   getNextRecognitionLocale,
   getSpeechRecognitionErrorMessage,
   getSpeechRecognitionConstructor,
   getSpeechRecognitionLocale,
   getSpeechOutputLocale,
+  isCustomersYes,
   pickVoice,
   shouldInterruptSpeech,
+  shouldPauseForInterim,
+  sortVoices,
 } from '../src/voice/speech.ts'
 
 test('gives recovery steps for denied microphone permission and ignores normal stop errors', () => {
@@ -43,10 +49,10 @@ test('resolves standard and WebKit-prefixed browser recognition constructors', (
   assert.equal(getSpeechRecognitionConstructor({}), null)
 })
 
-test('maps Auto-detect, English, and Hinglish recognition to English (India)', () => {
+test('listens in English for Auto-detect and English, in Hindi for Hinglish', () => {
   assert.equal(getSpeechRecognitionLocale('Auto-detect'), 'en-IN')
   assert.equal(getSpeechRecognitionLocale('English'), 'en-IN')
-  assert.equal(getSpeechRecognitionLocale('Hinglish'), 'en-IN')
+  assert.equal(getSpeechRecognitionLocale('Hinglish'), 'hi-IN')
 })
 
 test('maps Hindi recognition and spoken output language preferences', () => {
@@ -104,4 +110,63 @@ test('keeps the chosen voice unless it cannot read Hindi script', () => {
 test('single Hindi stop words can interrupt Aria', () => {
   assert.equal(shouldInterruptSpeech('रुको', 'आपका ऑर्डर', 0.9), true)
   assert.equal(shouldInterruptSpeech('ruko', 'Your order', 0.9), true)
+})
+
+const order = SAMPLE_ORDERS.find(({ id }) => id === 'ORD-103')
+const questions = ['English', 'Hindi', 'Hinglish'].flatMap((language) =>
+  ['Friendly', 'Formal', 'Empathetic'].flatMap((tone) =>
+    ['Short', 'Detailed'].map((replyLength) =>
+      confirmCancellationReply(order, { language, tone, replyLength }),
+    ),
+  ),
+)
+
+test('no part of a cancellation question can confirm it as an echo', () => {
+  for (const question of questions) {
+    const words = question.replaceAll('?', '').split(' ')
+    for (let start = 0; start < words.length; start += 1) {
+      for (let end = start + 1; end <= words.length; end += 1) {
+        const echo = words.slice(start, end).join(' ')
+        assert.equal(isClearYes(echo, 'ORD-103'), false, echo)
+      }
+    }
+  }
+  assert.equal(isCustomersYes('confirm', 'Please say yes to confirm.'), false)
+  assert.equal(isCustomersYes('yes', questions[0]), true)
+  assert.equal(isCustomersYes('हाँ', questions[0]), true)
+})
+
+test('stops for a customer talking over her, not for echo or noise', () => {
+  const spoken = 'Your order is currently processing and should arrive soon.'
+  assert.equal(shouldPauseForInterim('no wait I meant', spoken), true)
+  assert.equal(shouldPauseForInterim('wait', spoken), true)
+  assert.equal(shouldPauseForInterim('mera order cancel', spoken), true)
+  assert.equal(shouldPauseForInterim('currently processing', spoken), false)
+  assert.equal(shouldPauseForInterim('hmm', spoken), false)
+  assert.equal(shouldPauseForInterim('', spoken), false)
+})
+
+test('takes a one-word answer to a question but not an early yes to cancelling', () => {
+  assert.equal(shouldInterruptSpeech('yes', 'Is the box still sealed?', 0.9), true)
+  assert.equal(shouldInterruptSpeech('yes', 'Shipping is free.', 0.9), false)
+  assert.equal(shouldInterruptSpeech('cancel', 'Shipping is free.', 0.9), true)
+  for (const question of questions) {
+    assert.equal(shouldInterruptSpeech('haan', question, 0.95), false)
+    assert.equal(shouldPauseForInterim('haan ji', question), false)
+  }
+})
+
+test('chooses a natural female voice for Aria by default', () => {
+  const voice = (name, lang) => ({ name, lang })
+  const david = voice('Microsoft David', 'en-US')
+  const ravi = voice('Microsoft Ravi', 'en-IN')
+  const heera = voice('Microsoft Heera', 'en-IN')
+  const google = voice('Google UK English Female', 'en-GB')
+  const german = voice('Google Deutsch', 'de-DE')
+
+  assert.equal(pickVoice([david, ravi, heera], undefined, 'Hi', 'en-IN'), heera)
+  assert.equal(pickVoice([david, heera, google], undefined, 'Hi', 'en-IN'), google)
+  assert.equal(pickVoice([david, heera], undefined, 'Namaste ji', 'hi-IN'), heera)
+  assert.equal(pickVoice([david, heera], david, 'Hi', 'en-IN'), david)
+  assert.equal(sortVoices([german, david, heera]).at(-1), german)
 })

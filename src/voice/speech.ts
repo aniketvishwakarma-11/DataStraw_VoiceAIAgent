@@ -1,15 +1,21 @@
+import {
+  isCancellationQuestion,
+  isClearYes,
+} from '../domain/cancellationConfirmation.ts'
 import { hasDevanagari, toWords } from '../domain/language.ts'
 import type {
   ReplyLanguage,
   VoiceLanguagePreference,
 } from '../domain/types.ts'
+import { getNewWords } from './echo.ts'
 
 export type SpeechInputLanguage = VoiceLanguagePreference
 
 export function getSpeechRecognitionLocale(
   language: SpeechInputLanguage,
 ): 'en-IN' | 'hi-IN' {
-  return language === 'Hindi' ? 'hi-IN' : 'en-IN'
+  // Hindi recognition also understands the English words used in Hinglish.
+  return language === 'Hindi' || language === 'Hinglish' ? 'hi-IN' : 'en-IN'
 }
 
 /**
@@ -34,18 +40,54 @@ export function getSpeechOutputLocale(
   return language !== 'English' || hasDevanagari(text) ? 'hi-IN' : 'en-IN'
 }
 
+type VoiceLike = { name: string; lang: string }
+
+// Browsers do not report a voice's gender, so known names are listed here.
+const FEMALE_VOICE =
+  /female|neerja|heera|kalpana|swara|aditi|raveena|veena|lekha|zira|aria|jenny|samantha|susan|hazel|google (?:us english|हिन्दी)/i
+const MALE_VOICE =
+  /\bmale|ravi|hemant|madhur|prabhat|david|mark|george|james|guy|rishi|daniel/i
+const NATURAL_VOICE = /natural|neural|online|google|premium|enhanced/i
+
+function isHindiVoice(voice: VoiceLike): boolean {
+  return /^hi\b/i.test(voice.lang.replace('_', '-'))
+}
+
+function scoreVoice(voice: VoiceLike): number {
+  return (
+    (/^(?:en|hi)[-_]IN$/i.test(voice.lang) ? 2 : 0) +
+    (NATURAL_VOICE.test(voice.name) ? 3 : 0) +
+    (FEMALE_VOICE.test(voice.name) ? 4 : MALE_VOICE.test(voice.name) ? -4 : 0)
+  )
+}
+
+/** Best voices for Aria first: Indian, natural and female; others last. */
+export function sortVoices<T extends VoiceLike>(voices: readonly T[]): T[] {
+  const rank = (voice: T) =>
+    scoreVoice(voice) + (/^(?:en|hi)\b/i.test(voice.lang) ? 100 : 0)
+  return [...voices].sort((left, right) => rank(right) - rank(left))
+}
+
+export function hasHindiVoice(voices: readonly VoiceLike[]): boolean {
+  return voices.some(isHindiVoice)
+}
+
 /** Uses the manager's voice unless it cannot read the script of the reply. */
-export function pickVoice<T extends { lang: string }>(
+export function pickVoice<T extends VoiceLike>(
   voices: readonly T[],
   selectedVoice: T | undefined,
   text: string,
   locale: 'en-IN' | 'hi-IN',
 ): T | null {
-  const isHindiVoice = (voice: T) => /^hi\b/i.test(voice.lang.replace('_', '-'))
   if (selectedVoice && (!hasDevanagari(text) || isHindiVoice(selectedVoice))) {
     return selectedVoice
   }
-  return locale === 'hi-IN' ? (voices.find(isHindiVoice) ?? null) : null
+  const sorted = sortVoices(voices)
+  const hindiVoice = sorted.find(isHindiVoice)
+  if (locale === 'hi-IN' && (hindiVoice || hasDevanagari(text))) {
+    return hindiVoice ?? null
+  }
+  return sorted.find((voice) => /^en\b/i.test(voice.lang)) ?? null
 }
 
 /** Generous upper bound, used only if the browser never reports the end. */
@@ -77,8 +119,33 @@ export function getSpeechRecognitionErrorMessage(
   )
 }
 
-function normalizeSpeechText(text: string): string {
-  return toWords(text).join(' ')
+const STOP_WORDS = new Set(
+  toWords(
+    'no stop wait hold cancel hello nahi nahin ruko rukiye नहीं रुको रुकिए कैंसल कैंसिल हेलो हैलो',
+  ),
+)
+
+/** "Haan" said before Aria has finished asking is not yet an answer. */
+function isTooEarlyToConfirm(heardText: string, spokenText: string): boolean {
+  return (
+    isCancellationQuestion(spokenText) &&
+    isClearYes(heardText) &&
+    !/cancel|कैंसल|कैंसिल|रद्द/iu.test(heardText)
+  )
+}
+
+/** Decides from words still being recognised, so Aria stops mid-sentence. */
+export function shouldPauseForInterim(
+  heardText: string,
+  spokenText: string,
+): boolean {
+  const newWords = getNewWords(heardText, spokenText)
+  if (newWords.length === 0 || isTooEarlyToConfirm(heardText, spokenText)) {
+    return false
+  }
+  return newWords.length === 1
+    ? toWords(heardText).length === 1 && STOP_WORDS.has(newWords[0])
+    : newWords.length / toWords(heardText).length >= 0.5
 }
 
 export function shouldInterruptSpeech(
@@ -86,32 +153,35 @@ export function shouldInterruptSpeech(
   currentSpokenText: string,
   confidence: number,
 ): boolean {
-  const recognized = normalizeSpeechText(recognizedText)
-  if (recognized === '' || confidence < 0.6) {
+  const words = toWords(recognizedText)
+  if (
+    words.length === 0 ||
+    confidence < 0.6 ||
+    isTooEarlyToConfirm(recognizedText, currentSpokenText)
+  ) {
     return false
   }
 
-  const recognizedWords = recognized.split(' ')
-  if (recognizedWords.length === 1) {
+  const newWords = getNewWords(recognizedText, currentSpokenText)
+  if (words.length === 1) {
+    // A lone "yes" is an answer only if Aria is asking something.
+    const isAnswer =
+      isClearYes(recognizedText) && /[?？]\s*$/u.test(currentSpokenText)
     return (
-      confidence >= 0.8 &&
-      [
-        'no', 'stop', 'wait', 'hold', 'nahi', 'nahin', 'ruko', 'rukiye',
-        'नहीं', 'रुको', 'रुकिए',
-      ].includes(recognizedWords[0])
+      confidence >= 0.7 &&
+      newWords.length === 1 &&
+      (STOP_WORDS.has(words[0]) || isAnswer)
     )
   }
+  return newWords.length / words.length > 0.3
+}
 
-  const spoken = normalizeSpeechText(currentSpokenText)
-  const spokenWords = new Set(spoken.split(' '))
-  const matchingWords = recognizedWords.filter((word) => spokenWords.has(word))
-  const overlap = matchingWords.length / recognizedWords.length
-
-  if (spoken.includes(recognized) || overlap >= 0.7) {
-    return false
-  }
-
-  return true
+/** True when the agreeing word itself is the customer's, not Aria's echo. */
+export function isCustomersYes(heardText: string, spokenText: string): boolean {
+  return (
+    isClearYes(heardText) &&
+    getNewWords(heardText, spokenText).some((word) => isClearYes(word))
+  )
 }
 
 export interface SpeechRecognitionAlternativeLike {

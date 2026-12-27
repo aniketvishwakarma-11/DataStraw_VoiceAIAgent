@@ -160,3 +160,11 @@ export function removeEcho(
   })
   return echoLength === 0 ? heardText : heardWords.slice(echoLength).join(' ')
 }
+
+/** The heard words that sound like nothing in what Aria said. */
+export function getNewWords(heardText: string, spokenText: string): string[] {
+  const spoken = toWords(spokenText).map(soundKey)
+  return toWords(heardText).filter(
+    (word) => !spoken.some((said) => soundsAlike(soundKey(word), said)),
+  )
+}

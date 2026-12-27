@@ -34,12 +34,12 @@ import {
   createCallRecordDraft,
   finalizeCallRecord,
 } from './domain/callRecords.ts'
-import { isClearYes } from './domain/cancellationConfirmation.ts'
-import { resolveReplyLanguage } from './domain/language.ts'
+import { hasDevanagari, resolveReplyLanguage } from './domain/language.ts'
 import {
   GREETINGS,
   SILENCE_CHECK_INS,
   SILENCE_GOODBYES,
+  TECHNICAL_PROBLEM,
 } from './domain/replies.ts'
 import { getManagerDashboardMetrics } from './domain/dashboardMetrics.ts'
 import type {
@@ -57,8 +57,12 @@ import {
   getSpeechRecognitionLocale,
   getSpeechOutputLocale,
   getSpeechTimeoutMs,
+  hasHindiVoice,
+  isCustomersYes,
   pickVoice,
   shouldInterruptSpeech,
+  shouldPauseForInterim,
+  sortVoices,
 } from './voice/speech.ts'
 import type {
   SpeechRecognitionErrorEventLike,
@@ -84,6 +88,16 @@ const SILENCE_TIMEOUT_MS = 10_000
 const ECHO_WINDOW_MS = 5_000
 // Speech this soon after Aria stops must have begun while she was talking.
 const OVERLAP_WINDOW_MS = 1_000
+// Chrome confirms a phrase well within this time of its last change.
+const FINAL_RESULT_WINDOW_MS = 4_000
+
+/** The customer turn being answered, kept so later speech can be added to it. */
+interface PendingTurn {
+  text: string
+  finishedAt: number
+  previousMessages: ChatEntry[]
+  previousCall: CallRecord | null
+}
 
 type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking'
 
@@ -157,7 +171,8 @@ function App() {
   const callSequenceRef = useRef(0)
   const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings)
   const availableVoicesRef = useRef<SpeechSynthesisVoice[]>([])
-  const isSendingRef = useRef(false)
+  const pendingTurnRef = useRef<PendingTurn | null>(null)
+  const lastHeardRef = useRef({ text: '', at: 0 })
   const voiceCallActiveRef = useRef(false)
   const voiceStateRef = useRef<VoiceState>('idle')
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
@@ -213,7 +228,7 @@ function App() {
     }
 
     function updateAvailableVoices() {
-      const voices = synthesis.getVoices()
+      const voices = sortVoices(synthesis.getVoices())
       availableVoicesRef.current = voices
       setAvailableVoices(voices)
     }
@@ -247,6 +262,16 @@ function App() {
     },
     [],
   )
+
+  useEffect(() => {
+    // Refreshing or closing the page ends the call, so save it first.
+    function saveCallBeforeLeaving() {
+      pendingTurnRef.current = null
+      stopVoiceCall()
+    }
+    window.addEventListener('pagehide', saveCallBeforeLeaving)
+    return () => window.removeEventListener('pagehide', saveCallBeforeLeaving)
+  })
 
   function openSavedCall(callId: string) {
     // Render the details first so there is something to scroll to.
@@ -358,7 +383,7 @@ function App() {
     try {
       const settings = voiceSettingsRef.current
       const utterance = new SpeechSynthesisUtterance(
-        "Hello, I'm Aria from Aura Skincare.",
+        GREETINGS[hasHindiVoice([voice]) ? 'Hindi' : 'English'],
       )
       utterance.voice = voice
       utterance.rate = settings.speed
@@ -546,6 +571,11 @@ function App() {
         text,
         locale,
       )
+      if (!voice && hasDevanagari(text)) {
+        setVoiceError(
+          'No Hindi voice is available in this browser, so Aria may not be heard. Read the reply here, or choose Hinglish or English.',
+        )
+      }
       utterance.lang = voice?.lang ?? locale
       utterance.rate = settings.speed
       utterance.voice = voice
@@ -580,14 +610,36 @@ function App() {
     }
   }
 
-  async function sendChatTurn(messageText: string): Promise<void> {
-    const text = messageText.trim()
-    if (text === '' || isSendingRef.current) {
+  /**
+   * More speech arrived before the reply. Answer both parts as one turn, so
+   * nothing is lost and "yes... wait" is never taken as a plain yes.
+   */
+  function addToPendingTurn(turn: PendingTurn, text: string, finishedAt: number) {
+    pendingTurnRef.current = null
+    chatMessagesRef.current = turn.previousMessages
+    activeCallRef.current = turn.previousCall
+    void sendChatTurn(`${turn.text} ${text}`, finishedAt)
+  }
+
+  async function sendChatTurn(
+    messageText: string,
+    finishedAt = performance.now(),
+  ): Promise<void> {
+    const text = messageText.trim().slice(0, MAX_CHAT_MESSAGE_LENGTH)
+    if (text === '' || pendingTurnRef.current) {
       return
     }
 
     const activeCall = activeCallRef.current
     const callIdForTurn = activeCall?.callId ?? null
+    const previousMessages = chatMessagesRef.current
+    const turn: PendingTurn = {
+      text,
+      finishedAt,
+      previousMessages,
+      previousCall: activeCall,
+    }
+    pendingTurnRef.current = turn
     if (activeCall) {
       activeCallRef.current = appendCallTranscriptEntry(
         activeCall,
@@ -597,22 +649,21 @@ function App() {
       )
     }
 
-    const previousMessages = chatMessagesRef.current
     const pendingMessages = [
       ...previousMessages,
       createChatEntry('user', text),
     ]
     chatMessagesRef.current = pendingMessages
     setChatMessages(pendingMessages)
-    isSendingRef.current = true
     setIsSending(true)
     setChatError(null)
-    setHandoffRecord(null)
     hasCheckedInRef.current = false
     if (voiceCallActiveRef.current) {
+      if (voiceStateRef.current === 'speaking') {
+        cancelCurrentSpeech()
+      }
       updateVoiceState('thinking')
     }
-    const requestStartedAt = performance.now()
 
     try {
       const agentReply = await sendChatMessage(
@@ -627,6 +678,13 @@ function App() {
           customInstructions: voiceSettingsRef.current.customInstructions,
         },
       )
+      if (pendingTurnRef.current !== turn) {
+        return
+      }
+      setChatServiceStatus({
+        state: 'configured',
+        message: 'Gemini is configured on the server.',
+      })
       const actionResult = replyToAgentMessage(
         agentReply,
         demoOrderStateRef.current.orders,
@@ -664,7 +722,7 @@ function App() {
         setHandoffRecord(actionResult.handoff)
       }
 
-      const responseTimeMs = Math.max(0, performance.now() - requestStartedAt)
+      const responseTimeMs = Math.max(0, performance.now() - finishedAt)
       const currentCall = activeCallRef.current
       if (callIdForTurn && currentCall?.callId === callIdForTurn) {
         let updatedCall = appendCallTranscriptEntry(
@@ -692,9 +750,9 @@ function App() {
         updateRecognitionLocale()
       }
     } catch (error) {
-      chatMessagesRef.current = previousMessages
-      setChatMessages(previousMessages)
-      setDraft(text)
+      if (pendingTurnRef.current !== turn) {
+        return
+      }
       setChatServiceStatus(
         error instanceof ChatApiError && error.code === 'MISSING_API_KEY'
           ? { state: 'missing', message: error.message }
@@ -712,12 +770,19 @@ function App() {
           : 'The chat request failed unexpectedly. Please try again.',
       )
       if (voiceCallActiveRef.current) {
-        updateVoiceState('listening')
+        // Keep what the customer said, so the next request still has it.
+        sayAsAria(TECHNICAL_PROBLEM[replyLanguageRef.current])
+      } else if (!callIdForTurn) {
+        chatMessagesRef.current = previousMessages
+        setChatMessages(previousMessages)
+        setDraft(text)
       }
     } finally {
-      finalizePendingCallIfReady(callIdForTurn)
-      isSendingRef.current = false
-      setIsSending(false)
+      if (pendingTurnRef.current === turn) {
+        finalizePendingCallIfReady(callIdForTurn)
+        pendingTurnRef.current = null
+        setIsSending(false)
+      }
     }
   }
 
@@ -758,7 +823,7 @@ function App() {
 
     const activeCall = activeCallRef.current
     if (activeCall) {
-      if (isSendingRef.current) {
+      if (pendingTurnRef.current) {
         pendingCallEndRef.current = {
           callId: activeCall.callId,
           endedAt: new Date().toISOString(),
@@ -849,6 +914,7 @@ function App() {
     hasCheckedInRef.current = false
     lastSpokenRef.current = { text: '', endedAt: 0 }
     heardWhileSpeakingRef.current = false
+    lastHeardRef.current = { text: '', at: 0 }
     chatMessagesRef.current = []
     setChatMessages([])
     setHandoffRecord(null)
@@ -922,14 +988,37 @@ function App() {
           text,
         )
 
+      // The last change in what is heard is the closest sign of when the
+      // customer stopped; the final result arrives some time later.
+      const now = performance.now()
+      const interimHeard = interimParts.join(' ')
+      if (interimHeard !== '' && interimHeard !== lastHeardRef.current.text) {
+        lastHeardRef.current = { text: interimHeard, at: now }
+      }
+      const finishedAt =
+        now - lastHeardRef.current.at < FINAL_RESULT_WINDOW_MS
+          ? lastHeardRef.current.at
+          : now
+      if (finalParts.length > 0) {
+        lastHeardRef.current = { text: '', at: 0 }
+      }
+
+      const interimText = withoutEcho(interimHeard)
+      if (
+        voiceStateRef.current === 'speaking' &&
+        voiceCallActiveRef.current &&
+        shouldPauseForInterim(interimText, spokenTextRef.current)
+      ) {
+        cancelCurrentSpeech()
+        updateVoiceState('listening')
+      }
       setInterimTranscript(
-        voiceStateRef.current === 'speaking'
-          ? ''
-          : withoutEcho(interimParts.join(' ')),
+        voiceStateRef.current === 'speaking' ? '' : interimText,
       )
       const heardText = finalParts.join(' ').trim()
       const finalText =
-        voiceStateRef.current === 'listening' && isClearYes(heardText)
+        voiceStateRef.current === 'listening' &&
+        isCustomersYes(heardText, recentlySpoken)
           ? heardText
           : withoutEcho(heardText)
       if (
@@ -938,7 +1027,12 @@ function App() {
       ) {
         restartSilenceTimer()
       }
-      if (!finalText || !voiceCallActiveRef.current || isSendingRef.current) {
+      if (!finalText || !voiceCallActiveRef.current) {
+        return
+      }
+
+      if (pendingTurnRef.current) {
+        addToPendingTurn(pendingTurnRef.current, finalText, finishedAt)
         return
       }
 
@@ -955,7 +1049,7 @@ function App() {
         cancelCurrentSpeech()
       }
 
-      void sendChatTurn(finalText)
+      void sendChatTurn(finalText, finishedAt)
     }
     recognition.onerror = (event) => {
       if (recognitionRef.current === recognition) {
@@ -1002,6 +1096,7 @@ function App() {
 
   function handleChatSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    setDraft('')
     void sendChatTurn(draft)
   }
 
@@ -1140,7 +1235,9 @@ function App() {
                 <p className="chat-error" role="alert">
                   {chatError}
                   <span className="chat-error-recovery">
-                    Your message is still in the composer. Edit it or send it again when ready.
+                    {isCallActive
+                      ? 'Please say it again.'
+                      : 'Your message is back in the box below. Send it again when ready.'}
                   </span>
                 </p>
               ) : null}
@@ -1534,7 +1631,7 @@ function App() {
                       }
                     }}
                   >
-                    <option value="">Browser default</option>
+                    <option value="">Automatic (best voice for Aria)</option>
                     {availableVoices.map((voice) => (
                       <option key={getVoiceId(voice)} value={getVoiceId(voice)}>
                         {voice.name} ({voice.lang})
@@ -1549,7 +1646,7 @@ function App() {
                       Preview available voices
                     </span>
                     <div className="voice-preview-list">
-                      {availableVoices.slice(0, 2).map((voice) => (
+                      {availableVoices.map((voice) => (
                         <div
                           className="voice-preview-row"
                           key={getVoiceId(voice)}
@@ -1570,9 +1667,10 @@ function App() {
                         </div>
                       ))}
                     </div>
-                    {availableVoices.length < 2 ? (
-                      <small className="setting-help">
-                        Only one system voice is available in this browser.
+                    {!hasHindiVoice(availableVoices) ? (
+                      <small className="setting-help" role="status">
+                        No Hindi voice was found, so Hindi replies may not be
+                        spoken. Chrome adds one when it is online.
                       </small>
                     ) : null}
                   </div>
@@ -1588,8 +1686,8 @@ function App() {
                   (voice) => getVoiceId(voice) === voiceSettings.voiceId,
                 ) ? (
                   <p className="setting-help" role="status">
-                    The saved voice is unavailable here; the browser default
-                    will be used.
+                    The saved voice is unavailable here, so Aria picks the best
+                    one she can find.
                   </p>
                 ) : null}
 
@@ -1624,7 +1722,7 @@ function App() {
                   <small>
                     Applies from Aria's next reply. Auto-detect starts listening
                     in English (India) and switches to Hindi when the customer
-                    does.
+                    does. Hindi and Hinglish listen in Hindi from the start.
                   </small>
                 </label>
 
@@ -1753,7 +1851,7 @@ function App() {
                   {selectedCall.voiceSettings.tone} ·{' '}
                   {selectedCall.voiceSettings.replyLength} ·{' '}
                   {selectedCall.voiceSettings.language} ·{' '}
-                  {selectedCall.voiceSettings.voiceId || 'Browser default'}
+                  {selectedCall.voiceSettings.voiceId || 'Automatic voice'}
                 </dd>
               </div>
               <div className="call-detail-wide">
@@ -1771,6 +1869,30 @@ function App() {
                 </div>
               ) : null}
             </dl>
+
+            {selectedCall.handoff ? (
+              <>
+                <h3 className="history-transcript-title">Handoff</h3>
+                <dl className="call-detail-grid">
+                  <div>
+                    <dt>Customer</dt>
+                    <dd>{selectedCall.handoff.customerName ?? 'Not provided'}</dd>
+                  </div>
+                  <div>
+                    <dt>Order</dt>
+                    <dd>{selectedCall.handoff.orderId ?? 'Not provided'}</dd>
+                  </div>
+                  <div className="call-detail-wide">
+                    <dt>Reason</dt>
+                    <dd>{selectedCall.handoff.reason}</dd>
+                  </div>
+                  <div className="call-detail-wide">
+                    <dt>Summary</dt>
+                    <dd>{selectedCall.handoff.summary}</dd>
+                  </div>
+                </dl>
+              </>
+            ) : null}
 
             <h3 className="history-transcript-title">Transcript</h3>
             <ol className="history-transcript">
