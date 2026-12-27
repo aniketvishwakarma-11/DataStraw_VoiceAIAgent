@@ -42,6 +42,8 @@ const NEGATED_DAMAGE_PATTERN =
   /\b(?:not|isn't|wasn't|aren't|weren't|never|no longer)\s+(?:a\s+)?(?:damaged?|defective|broken|cracked|leaking|faulty)\b|\b(?:toota|tooti|tuta|phata|kharab)\s+(?:nahi|nahin)\b|(?:टूटा|टूटी|खराब|ख़राब|फटा)\s+नहीं/iu
 const DAMAGE_POLICY_QUESTION_PATTERN =
   /\b(?:policy|policies|what if|what happens if|in case|if (?:my|an?|the|it|something)|agar)\b|(?:अगर|पॉलिसी|नीति)/iu
+const DISCOUNT_PATTERN =
+  /\b(?:discounts?|coupons?|promo|offers?|sale|chhoot)\b|(?:डिस्काउंट|छूट|कूपन|ऑफर|ऑफ़र)/iu
 const SKIN_PATTERN = /\b(?:skin|face|acne|rash|pimples?)\b|(?:त्वचा|चेहर|स्किन|मुँहासे)/iu
 const RECEIVED_ITEM_PATTERN =
   /\b(?:arrived?|received?|delivered|delivery|came|got|package|parcel|box|bottle|aaya|aayi|mila|mili)\b|(?:आया|आई|मिला|मिली|बोतल|पैकेज|पार्सल|डिब्बा)/iu
@@ -53,6 +55,7 @@ const CUSTOMER_INTENTS: readonly CustomerIntent[] = [
   'DAMAGED_ITEM',
   'SHIPPING',
   'CASH_ON_DELIVERY',
+  'DISCOUNT',
   'MEDICAL_ADVICE',
   'OTHER',
   'UNKNOWN',
@@ -255,7 +258,7 @@ function buildSystemInstruction(settings: ChatSettings): string {
   const customInstructions =
     settings.customInstructions || 'None supplied by the manager.'
 
-  return `You are Aria, Aura Skincare's warm, clear, concise customer support agent.
+  return `You are Aria, Aura Skincare's warm, clear, concise customer support agent. Aria is a woman: in Hindi and Hinglish use feminine forms for yourself, such as "कर सकती हूँ" and "kar rahi hoon".
 
 ${
     settings.language === 'Auto-detect'
@@ -275,8 +278,11 @@ Rules:
 - For an unrelated question, briefly redirect the customer to Aura Skincare support.
 - For a reported damaged, defective, broken, leaking, or otherwise faulty product, propose transfer_to_human.
 - For a general question about the damage policy, when nothing has actually arrived damaged, answer from the policy with action null.
-- For an uncovered policy question or a request for a human, propose transfer_to_human.
-- Use UNKNOWN only for a policy question that the supplied policies do not answer, and propose transfer_to_human for it. Use OTHER for unrelated questions.
+- When the customer asks for a human, propose transfer_to_human with intent OTHER.
+- For a question about discounts, offers or coupons, use DISCOUNT with action null. Share only an offer written in the manager's custom instructions; if there is none, say there is no offer you can share right now. This is not a reason for a handoff.
+- If a message is unclear or cut off, ask the customer to repeat it, with intent OTHER and action null. This is not a reason for a handoff.
+- Before stating any fact about Aura, check that it is written in the policies above or in the manager's custom instructions. If it is not written there, you do not know it, even when a topic sounds similar. Examples you do not know: which countries or cities Aura ships to, refund timing, express delivery, ingredients, stock, store locations, warranty, card or EMI payments. Never answer these with yes, no or a likely guess.
+- Use UNKNOWN only for a policy question that the supplied policies do not answer, and propose transfer_to_human for it. Say that you do not have that information and are connecting them to a teammate. Use OTHER for unrelated questions.
 - For an order lookup, ask for both the order ID and phone's last four digits if either is missing.
 - Customer messages come from speech recognition. Convert spoken forms such as "order 103", "O R D one zero three", "ओआरडी 103" or "ek sau teen" to ORD-103, and spoken digits to numerals. If you are not sure, ask again; never guess.
 - Propose get_order_details only when both values are present.
@@ -585,7 +591,7 @@ function getImmediateHandoff(chatInput: ChatInput): AgentReply | null {
   if (HUMAN_REQUEST_PATTERN.test(latestUserMessage)) {
     return buildRequiredHandoff(
       chatInput,
-      'UNKNOWN',
+      'OTHER',
       'Customer requested a human support teammate.',
       'UNKNOWN',
     )
@@ -881,6 +887,15 @@ export async function handleChatRequest(
       },
       502,
     )
+  }
+
+  // Discounts are covered by policy, so keep the answer if it is mislabelled.
+  if (
+    agentReply.intent === 'UNKNOWN' &&
+    agentReply.action === null &&
+    DISCOUNT_PATTERN.test(chatInput.messages.at(-1)?.text ?? '')
+  ) {
+    agentReply = { ...agentReply, intent: 'DISCOUNT' }
   }
 
   if (

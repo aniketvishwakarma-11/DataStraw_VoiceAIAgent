@@ -228,3 +228,19 @@ test('tool replies follow the language, tone and reply length', () => {
   )
   assert.ok(reply({ ...base, replyLength: 'Detailed' }).length > reply(base).length)
 })
+
+test('a handoff says when Aria lacks the information, but not on a simple request', () => {
+  const textFor = (intent) =>
+    executeChatAction(
+      {
+        toolName: 'transfer_to_human',
+        arguments: { reason: 'Needs help', summary: 'Needs help' },
+      },
+      intent,
+      freshOrders(),
+    ).assistantText
+
+  assert.match(textFor('UNKNOWN'), /don't have that information/)
+  assert.doesNotMatch(textFor('OTHER'), /don't have that information|sorry/)
+  assert.match(textFor('DAMAGED_ITEM'), /sorry/)
+})

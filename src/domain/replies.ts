@@ -159,19 +159,27 @@ export function cancelledReply(order: OrderDetails, style: ReplyStyle): string {
   return withOpener(style, 'good', body)
 }
 
-export function handoffReply(style: ReplyStyle): string {
-  return withOpener(
-    style,
-    'bad',
-    pick(style, {
-      English:
-        "I'm connecting you to a support teammate and sharing your details, so you won't have to repeat yourself. This is a simulated connection: the demo does not connect you to a live person.",
-      Hindi:
-        'मैं आपको हमारी सपोर्ट टीम से जोड़ रही हूँ और आपकी जानकारी उन्हें दे रही हूँ, ताकि आपको दोबारा न बताना पड़े। यह सिर्फ़ डेमो है, इसमें असली व्यक्ति से बात नहीं होगी।',
-      Hinglish:
-        'Main aapko hamari support team se connect kar rahi hoon aur aapki details share kar rahi hoon, taaki aapko dobara na batana pade. Yeh sirf demo hai, ismein real person se baat nahi hogi.',
-    }),
-  )
+export function handoffReply(
+  style: ReplyStyle,
+  cause: 'complaint' | 'not-covered' | 'request',
+): string {
+  const connecting = pick(style, {
+    English:
+      "I'm connecting you to a support teammate and sharing your details, so you won't have to repeat yourself. This is a simulated connection: the demo does not connect you to a live person.",
+    Hindi:
+      'मैं आपको हमारी सपोर्ट टीम से जोड़ रही हूँ और आपकी जानकारी उन्हें दे रही हूँ, ताकि आपको दोबारा न बताना पड़े। यह सिर्फ़ डेमो है, इसमें असली व्यक्ति से बात नहीं होगी।',
+    Hinglish:
+      'Main aapko hamari support team se connect kar rahi hoon aur aapki details share kar rahi hoon, taaki aapko dobara na batana pade. Yeh sirf demo hai, ismein real person se baat nahi hogi.',
+  })
+  if (cause === 'not-covered') {
+    const noInformation = pick(style, {
+      English: "I'm sorry, I don't have that information.",
+      Hindi: 'माफ़ कीजिए, मेरे पास इसकी जानकारी नहीं है।',
+      Hinglish: 'Sorry, mere paas iski jaankari nahi hai.',
+    })
+    return `${noInformation} ${connecting}`
+  }
+  return withOpener(style, cause === 'complaint' ? 'bad' : 'good', connecting)
 }
 
 export function toolErrorReply(code: ToolErrorCode, style: ReplyStyle): string {

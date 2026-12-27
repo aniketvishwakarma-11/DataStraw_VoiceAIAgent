@@ -19,6 +19,7 @@ const CUSTOMER_INTENTS: readonly CustomerIntent[] = [
   'DAMAGED_ITEM',
   'SHIPPING',
   'CASH_ON_DELIVERY',
+  'DISCOUNT',
   'MEDICAL_ADVICE',
   'OTHER',
   'UNKNOWN',

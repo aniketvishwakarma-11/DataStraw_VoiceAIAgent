@@ -187,7 +187,14 @@ export function executeChatAction(
       }
 
       return {
-        assistantText: handoffReply(style),
+        assistantText: handoffReply(
+          style,
+          intent === 'DAMAGED_ITEM'
+            ? 'complaint'
+            : intent === 'UNKNOWN'
+              ? 'not-covered'
+              : 'request',
+        ),
         orders,
         ordersChanged: false,
         handoff: result.data,

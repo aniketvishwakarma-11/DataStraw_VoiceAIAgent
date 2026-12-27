@@ -128,7 +128,7 @@ test('prepares an explicit human handoff without requiring the AI provider', asy
   assert.deepEqual((await response.json()).data, {
     reply:
       'A simulated handoff is being prepared for a support teammate. This demo does not connect you to a live person.',
-    intent: 'UNKNOWN',
+    intent: 'OTHER',
     language: 'English',
     sentiment: 'UNKNOWN',
     action: {
@@ -621,4 +621,31 @@ test('connects on Hindi and Hinglish requests for a person', async () => {
     const { action } = await replyFor(null, text)
     assert.equal(action?.toolName, 'transfer_to_human', text)
   }
+})
+
+test('answers a discount question even when the model labels it unknown', async () => {
+  async function dataFor(text) {
+    const response = await handleChatRequest(
+      makeRequest({ ...validInput, messages: [{ role: 'user', text }] }),
+      {
+        apiKey: 'test-secret',
+        fetcher: async () =>
+          makeProviderResponse({
+            reply: 'There is no offer right now.',
+            intent: 'UNKNOWN',
+            action: null,
+          }),
+      },
+    )
+    return (await response.json()).data
+  }
+
+  for (const text of ['डिस्काउंट कैसे मिलता है', 'Any coupon code?']) {
+    const data = await dataFor(text)
+    assert.equal(data.intent, 'DISCOUNT')
+    assert.equal(data.action, null)
+    assert.equal(data.reply, 'There is no offer right now.')
+  }
+  const uncovered = await dataFor('Do you ship to Dubai?')
+  assert.equal(uncovered.action.toolName, 'transfer_to_human')
 })
