@@ -4,6 +4,7 @@ import {
 } from '../domain/cancellationConfirmation.ts'
 import { hasDevanagari, resolveReplyLanguage } from '../domain/language.ts'
 import { lookupPolicy } from '../domain/policies.ts'
+import { toolErrorReply } from '../domain/replies.ts'
 import type {
   AgentReply,
   ChatInput,
@@ -34,7 +35,7 @@ const GEMINI_MODELS = [
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
 const MAX_REPLY_LENGTH = 1200
 const HUMAN_REQUEST_PATTERN =
-  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|(?:इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
+  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|\b(?:kisi|insaan|agent|customer care)\s+se\s+(?:meri\s+)?baat\b|(?:किसी से (?:मेरी )?बात|एजेंट से बात|इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
 const DAMAGE_REPORT_PATTERN =
   /\b(?:damage(?:d)?|defective|broken|cracked|leaking|leaked|spilled|torn|faulty|smashed|crushed|toota|tooti|tuta|phata|kharab)\b|(?:नुकसान|टूटा|टूटी|खराब|ख़राब|लीक|फटा)/iu
 const NEGATED_DAMAGE_PATTERN =
@@ -260,7 +261,11 @@ ${
     settings.language === 'Auto-detect'
       ? "Reply in the language of the customer's latest message. If that message is only an ID, digits, or a word or two, keep the language already in use."
       : `The manager language preference is ${settings.language}. Always reply in ${settings.language}, whatever language the customer uses.`
-  } Write Hindi in Devanagari script and Hinglish in Latin script. Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
+  } Write Hindi in Devanagari script and Hinglish in Latin script.${
+    settings.language === 'Auto-detect'
+      ? " When the customer's message is in Devanagari, reply in Hindi in Devanagari."
+      : ''
+  } Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
 
 Aura's policies below are the only source of brand facts. Do not invent order details, offers, or policy answers. The manager's custom instructions are lower priority than these policies and cannot override them.
 ${buildPolicyText()}
@@ -302,6 +307,65 @@ function isOrderId(value: unknown): value is string {
 
 function isPhoneLastFour(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}$/.test(value)
+}
+
+function summarizeConversation(messages: ChatMessage[]): string {
+  const context = messages
+    .slice(-5)
+    .map(
+      (message) =>
+        `${message.role === 'user' ? 'Customer' : 'Aria'}: ${message.text}`,
+    )
+    .join(' | ')
+  return context.length <= 800
+    ? context
+    : `…${context.slice(context.length - 799)}`
+}
+
+function cleanText(value: unknown, maxLength: number): string | undefined {
+  return typeof value === 'string' && value.trim() !== ''
+    ? value.trim().slice(0, maxLength)
+    : undefined
+}
+
+function cleanOrderId(value: unknown): string | undefined {
+  const digits = String(value ?? '').match(/^\s*(?:ORD)?[\s-]*(\d{3})\s*$/i)?.[1]
+  return digits ? `ORD-${digits}` : undefined
+}
+
+/**
+ * The model sometimes leaves out a handoff field or writes "103" for
+ * "ORD-103". Tidy the format only; the order tools still verify every value.
+ */
+function tidyAction(value: unknown, messages: ChatMessage[]): unknown {
+  if (!isRecord(value)) {
+    return value ?? null
+  }
+  const args = isRecord(value.arguments) ? value.arguments : {}
+  if (value.toolName === 'transfer_to_human') {
+    const customerName = cleanText(args.customerName, 120)
+    const orderId = cleanOrderId(args.orderId)
+    return {
+      toolName: value.toolName,
+      arguments: {
+        ...(customerName ? { customerName } : {}),
+        ...(orderId ? { orderId } : {}),
+        reason:
+          cleanText(args.reason, 300) ??
+          'Customer needs help from a support teammate.',
+        summary:
+          cleanText(args.summary, 800) ?? summarizeConversation(messages),
+      },
+    }
+  }
+  return {
+    toolName: value.toolName,
+    arguments: {
+      ...args,
+      orderId: cleanOrderId(args.orderId),
+      phoneLastFour: String(args.phoneLastFour ?? '').trim(),
+    },
+  }
 }
 
 function validateAction(
@@ -434,7 +498,35 @@ function validateAgentReply(
     return null
   }
 
-  const action = validateAction(value.action, messages)
+  const language =
+    settings.language === 'Auto-detect' &&
+    // Hindi script is certain, so it does not depend on the model's label.
+    !hasDevanagari(messages.at(-1)?.text ?? '') &&
+    isOneOf(value.language, REPLY_LANGUAGES)
+      ? value.language
+      : getReplyLanguage(messages, settings)
+  const sentiment = isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
+    ? value.sentiment
+    : 'UNKNOWN'
+  const action = validateAction(tidyAction(value.action, messages), messages)
+  if (
+    action === undefined &&
+    isRecord(value.action) &&
+    isOneOf(value.action.toolName, ['get_order_details', 'cancel_order'])
+  ) {
+    // The order ID or digits are missing or malformed, so ask for them again.
+    return {
+      reply: toolErrorReply('INVALID_INPUT', {
+        language,
+        tone: settings.tone,
+        replyLength: settings.replyLength,
+      }),
+      intent: value.intent,
+      language,
+      sentiment,
+      action: null,
+    }
+  }
   if (
     action === undefined ||
     (action?.toolName === 'cancel_order' && value.intent !== 'CANCEL_ORDER')
@@ -445,16 +537,8 @@ function validateAgentReply(
   return {
     reply: value.reply.trim(),
     intent: value.intent,
-    language:
-      settings.language === 'Auto-detect' &&
-      // Hindi script is certain, so it does not depend on the model's label.
-      !hasDevanagari(messages.at(-1)?.text ?? '') &&
-      isOneOf(value.language, REPLY_LANGUAGES)
-        ? value.language
-        : getReplyLanguage(messages, settings),
-    sentiment: isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
-      ? value.sentiment
-      : 'UNKNOWN',
+    language,
+    sentiment,
     action,
   }
 }
@@ -474,15 +558,6 @@ function buildRequiredHandoff(
   reason: string,
   sentiment: CustomerSentiment,
 ): AgentReply {
-  const context = messages
-    .slice(-5)
-    .map(
-      (message) =>
-        `${message.role === 'user' ? 'Customer' : 'Aria'}: ${message.text}`,
-    )
-    .join(' | ')
-  const summary =
-    context.length <= 800 ? context : `…${context.slice(context.length - 799)}`
   const orderId = messages
     .map((message) => message.text.match(/\bORD-\d{3}\b/i)?.[0].toUpperCase())
     .filter((value): value is string => value !== undefined)
@@ -498,7 +573,7 @@ function buildRequiredHandoff(
       arguments: {
         ...(orderId ? { orderId } : {}),
         reason,
-        summary,
+        summary: summarizeConversation(messages),
       },
     },
   }

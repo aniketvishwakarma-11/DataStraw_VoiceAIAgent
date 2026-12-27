@@ -573,3 +573,52 @@ test('tries the backup model when the first is busy, but not on a rejected key',
   })
   assert.equal(calls, 1)
 })
+
+async function replyFor(action, text = 'ठीक है कनेक्ट कीजिए') {
+  const response = await handleChatRequest(
+    makeRequest({ ...validInput, messages: [{ role: 'user', text }] }),
+    {
+      apiKey: 'test-secret',
+      fetcher: async () =>
+        makeProviderResponse({ reply: 'One moment.', intent: 'OTHER', action }),
+    },
+  )
+  assert.equal(response.status, 200)
+  return (await response.json()).data
+}
+
+test('completes a handoff when the model leaves out or empties fields', async () => {
+  const { action } = await replyFor({
+    toolName: 'transfer_to_human',
+    arguments: { reason: 'Customer asked.', orderId: null, customerName: '' },
+  })
+  assert.deepEqual(action.arguments, {
+    reason: 'Customer asked.',
+    summary: 'Customer: ठीक है कनेक्ट कीजिए',
+  })
+})
+
+test('tidies a short order ID and asks again when details are missing', async () => {
+  const tidy = await replyFor({
+    toolName: 'get_order_details',
+    arguments: { orderId: '103', phoneLastFour: 1177 },
+  })
+  assert.deepEqual(tidy.action.arguments, {
+    orderId: 'ORD-103',
+    phoneLastFour: '1177',
+  })
+
+  const missing = await replyFor({
+    toolName: 'get_order_details',
+    arguments: { orderId: 'ORD-103', phoneLastFour: null },
+  })
+  assert.equal(missing.action, null)
+  assert.match(missing.reply, /आख़िरी चार अंक/)
+})
+
+test('connects on Hindi and Hinglish requests for a person', async () => {
+  for (const text of ['किसी से बात कराओ मेरी', 'kisi se baat karni hai']) {
+    const { action } = await replyFor(null, text)
+    assert.equal(action?.toolName, 'transfer_to_human', text)
+  }
+})
