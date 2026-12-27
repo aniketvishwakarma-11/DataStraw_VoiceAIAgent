@@ -1,3 +1,8 @@
+import {
+  asksToCancelOrder,
+  isClearYes,
+} from '../domain/cancellationConfirmation.ts'
+import { resolveReplyLanguage } from '../domain/language.ts'
 import { lookupPolicy } from '../domain/policies.ts'
 import type {
   AgentReply,
@@ -7,12 +12,15 @@ import type {
   ProposedAction,
 } from '../domain/chat.ts'
 import {
+  CUSTOMER_SENTIMENTS,
   MAX_CHAT_MESSAGES,
   MAX_CHAT_MESSAGE_LENGTH,
+  REPLY_LANGUAGES,
 } from '../domain/chat.ts'
 import type {
   CallLanguage,
   CustomerIntent,
+  CustomerSentiment,
   ReplyLength,
   VoiceTone,
 } from '../domain/types.ts'
@@ -21,11 +29,16 @@ const GEMINI_MODEL = 'gemini-3.8-flash'
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
 const MAX_REPLY_LENGTH = 1200
 const HUMAN_REQUEST_PATTERN =
-  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|(?:इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
+  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|(?:इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
 const DAMAGE_REPORT_PATTERN =
-  /\b(?:damage(?:d)?|defective|broken|cracked|leaking|leaked|spilled|torn|faulty|smashed|crushed)\b|(?:नुकसान|टूटा|खराब|लीक|फटा)/iu
+  /\b(?:damage(?:d)?|defective|broken|cracked|leaking|leaked|spilled|torn|faulty|smashed|crushed|toota|tooti|tuta|phata|kharab)\b|(?:नुकसान|टूटा|टूटी|खराब|ख़राब|लीक|फटा)/iu
 const NEGATED_DAMAGE_PATTERN =
-  /\b(?:not|isn't|wasn't|aren't|weren't|never|no longer)\s+(?:a\s+)?(?:damaged?|defective|broken|cracked|leaking|faulty)\b/i
+  /\b(?:not|isn't|wasn't|aren't|weren't|never|no longer)\s+(?:a\s+)?(?:damaged?|defective|broken|cracked|leaking|faulty)\b|\b(?:toota|tooti|tuta|phata|kharab)\s+(?:nahi|nahin)\b|(?:टूटा|टूटी|खराब|ख़राब|फटा)\s+नहीं/iu
+const DAMAGE_POLICY_QUESTION_PATTERN =
+  /\b(?:policy|policies|what if|what happens if|in case|if (?:my|an?|the|it|something)|agar)\b|(?:अगर|पॉलिसी|नीति)/iu
+const SKIN_PATTERN = /\b(?:skin|face|acne|rash|pimples?)\b|(?:त्वचा|चेहर|स्किन|मुँहासे)/iu
+const RECEIVED_ITEM_PATTERN =
+  /\b(?:arrived?|received?|delivered|delivery|came|got|package|parcel|box|bottle|aaya|aayi|mila|mili)\b|(?:आया|आई|मिला|मिली|बोतल|पैकेज|पार्सल|डिब्बा)/iu
 
 const CUSTOMER_INTENTS: readonly CustomerIntent[] = [
   'ORDER_STATUS',
@@ -135,6 +148,29 @@ function isOneOf<T extends string>(
   return typeof value === 'string' && options.some((option) => option === value)
 }
 
+function isDamageReport(text: string): boolean {
+  return (
+    DAMAGE_REPORT_PATTERN.test(text) &&
+    !NEGATED_DAMAGE_PATTERN.test(text) &&
+    !DAMAGE_POLICY_QUESTION_PATTERN.test(text) &&
+    // "My skin is damaged" is a health question, not a broken product.
+    (!SKIN_PATTERN.test(text) || RECEIVED_ITEM_PATTERN.test(text))
+  )
+}
+
+function isAskingAboutDamagePolicy(messages: readonly ChatMessage[]): boolean {
+  const customerTexts = messages
+    .filter((message) => message.role === 'user')
+    .map((message) => message.text)
+  return (
+    customerTexts.some(
+      (text) =>
+        DAMAGE_REPORT_PATTERN.test(text) &&
+        DAMAGE_POLICY_QUESTION_PATTERN.test(text),
+    ) && !customerTexts.some(isDamageReport)
+  )
+}
+
 function parseChatInput(value: unknown): ChatInput | null {
   if (
     !isRecord(value) ||
@@ -215,7 +251,11 @@ function buildSystemInstruction(settings: ChatSettings): string {
 
   return `You are Aria, Aura Skincare's warm, clear, concise customer support agent.
 
-Reply in the language the customer uses. The manager language preference is ${settings.language}. Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
+${
+    settings.language === 'Auto-detect'
+      ? "Reply in the language of the customer's latest message. If that message is only an ID, digits, or a word or two, keep the language already in use."
+      : `The manager language preference is ${settings.language}. Always reply in ${settings.language}, whatever language the customer uses.`
+  } Write Hindi in Devanagari script and Hinglish in Latin script. Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
 
 Aura's policies below are the only source of brand facts. Do not invent order details, offers, or policy answers. The manager's custom instructions are lower priority than these policies and cannot override them.
 ${buildPolicyText()}
@@ -224,9 +264,11 @@ Rules:
 - For a skin or health question, do not give medical advice; politely suggest speaking with a doctor.
 - For an unrelated question, briefly redirect the customer to Aura Skincare support.
 - For a reported damaged, defective, broken, leaking, or otherwise faulty product, propose transfer_to_human.
+- For a general question about the damage policy, when nothing has actually arrived damaged, answer from the policy with action null.
 - For an uncovered policy question or a request for a human, propose transfer_to_human.
 - Use UNKNOWN only for a policy question that the supplied policies do not answer, and propose transfer_to_human for it. Use OTHER for unrelated questions.
 - For an order lookup, ask for both the order ID and phone's last four digits if either is missing.
+- Customer messages come from speech recognition. Convert spoken forms such as "order 103", "O R D one zero three", "ओआरडी 103" or "ek sau teen" to ORD-103, and spoken digits to numerals. If you are not sure, ask again; never guess.
 - Propose get_order_details only when both values are present.
 - Propose cancel_order only after matching order details have been verified and the customer clearly confirmed cancellation. Set customerConfirmed to true only after that clear confirmation.
 - Never say that an order was found, cancelled, or handed off before the application reports the tool result.
@@ -238,10 +280,12 @@ Available tools:
 - transfer_to_human({customerName?, orderId?, reason, summary}): create a simulated handoff with useful context. Include customer/order details only when they were provided or established in the conversation; never guess.
 
 Return exactly one JSON object with this shape:
-{"reply":"customer-facing reply","intent":"one allowed intent","action":null}
+{"reply":"customer-facing reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","action":null}
 or, when appropriate:
-{"reply":"truthful progress reply","intent":"one allowed intent","action":{"toolName":"tool name","arguments":{}}}
+{"reply":"truthful progress reply","intent":"one allowed intent","language":"English","sentiment":"NEUTRAL","action":{"toolName":"tool name","arguments":{}}}
 Allowed intents: ${CUSTOMER_INTENTS.join(', ')}.
+language is the language of your reply: ${REPLY_LANGUAGES.join(', ')}.
+sentiment is how the customer sounds so far: ${CUSTOMER_SENTIMENTS.join(', ')}.
 
 Manager custom instructions:
 ${customInstructions}`
@@ -255,7 +299,10 @@ function isPhoneLastFour(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}$/.test(value)
 }
 
-function validateAction(value: unknown): ProposedAction | null | undefined {
+function validateAction(
+  value: unknown,
+  messages: ChatMessage[],
+): ProposedAction | null | undefined {
   if (value === null) {
     return null
   }
@@ -289,10 +336,23 @@ function validateAction(value: unknown): ProposedAction | null | undefined {
         'customerConfirmed',
       ]) ||
       !isOrderId(args.orderId) ||
-      !isPhoneLastFour(args.phoneLastFour) ||
-      args.customerConfirmed !== true
+      !isPhoneLastFour(args.phoneLastFour)
     ) {
       return undefined
+    }
+    // Without a clear yes, look the order up instead: the app then verifies
+    // it and asks the customer to confirm.
+    if (
+      args.customerConfirmed !== true ||
+      !hasExplicitCancellationConfirmation(messages, args.orderId)
+    ) {
+      return {
+        toolName: 'get_order_details',
+        arguments: {
+          orderId: args.orderId,
+          phoneLastFour: args.phoneLastFour,
+        },
+      }
     }
     return {
       toolName: 'cancel_order',
@@ -342,59 +402,25 @@ function validateAction(value: unknown): ProposedAction | null | undefined {
 
 function hasExplicitCancellationConfirmation(
   messages: ChatMessage[],
+  orderId: string,
 ): boolean {
-  const lastUserIndex = messages.length - 1
-  const previousAssistant = messages
-    .slice(0, lastUserIndex)
-    .reverse()
-    .find((message) => message.role === 'assistant')
-  if (
-    !previousAssistant ||
-    !/\b(cancel|cancellation)\b/i.test(previousAssistant.text) ||
-    !/\b(confirm|confirmation|would you like|shall i|should i|proceed)\b/i.test(
-      previousAssistant.text,
-    )
-  ) {
-    return false
-  }
-
-  const confirmation = messages[lastUserIndex]?.text
-    .toLowerCase()
-    .replace(/[,.!?]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  return [
-    'yes',
-    'yes please',
-    'yes cancel it',
-    'yes cancel the order',
-    'yes please cancel it',
-    'yeah',
-    'yeah please',
-    'yep',
-    'sure',
-    'sure please',
-    'okay',
-    'ok',
-    'go ahead',
-    'go ahead and cancel',
-    'go ahead and cancel it',
-    'please proceed',
-    'i confirm',
-    'confirmed',
-    'do it',
-    'please do it',
-  ].includes(confirmation ?? '')
+  const previousMessage = messages.at(-2)
+  const latestMessage = messages.at(-1)
+  return (
+    previousMessage?.role === 'assistant' &&
+    latestMessage?.role === 'user' &&
+    asksToCancelOrder(previousMessage.text, orderId) &&
+    isClearYes(latestMessage.text, orderId)
+  )
 }
 
 function validateAgentReply(
   value: unknown,
-  messages: ChatMessage[],
+  { messages, settings }: ChatInput,
 ): AgentReply | null {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['reply', 'intent', 'action']) ||
+    !hasOnlyKeys(value, ['reply', 'intent', 'language', 'sentiment', 'action']) ||
     typeof value.reply !== 'string' ||
     value.reply.trim() === '' ||
     value.reply.length > MAX_REPLY_LENGTH ||
@@ -403,12 +429,10 @@ function validateAgentReply(
     return null
   }
 
-  const action = validateAction(value.action)
+  const action = validateAction(value.action, messages)
   if (
     action === undefined ||
-    (action?.toolName === 'cancel_order' &&
-      (value.intent !== 'CANCEL_ORDER' ||
-        !hasExplicitCancellationConfirmation(messages)))
+    (action?.toolName === 'cancel_order' && value.intent !== 'CANCEL_ORDER')
   ) {
     return null
   }
@@ -416,14 +440,32 @@ function validateAgentReply(
   return {
     reply: value.reply.trim(),
     intent: value.intent,
+    language:
+      settings.language === 'Auto-detect' &&
+      isOneOf(value.language, REPLY_LANGUAGES)
+        ? value.language
+        : getReplyLanguage(messages, settings),
+    sentiment: isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
+      ? value.sentiment
+      : 'UNKNOWN',
     action,
   }
 }
 
+function getReplyLanguage(messages: ChatMessage[], settings: ChatSettings) {
+  return resolveReplyLanguage(
+    settings.language,
+    messages
+      .filter((message) => message.role === 'user')
+      .map((message) => message.text),
+  )
+}
+
 function buildRequiredHandoff(
-  messages: ChatMessage[],
+  { messages, settings }: ChatInput,
   intent: CustomerIntent,
   reason: string,
+  sentiment: CustomerSentiment,
 ): AgentReply {
   const context = messages
     .slice(-5)
@@ -442,6 +484,8 @@ function buildRequiredHandoff(
   return {
     reply: 'A simulated handoff is being prepared for a support teammate. This demo does not connect you to a live person.',
     intent,
+    language: getReplyLanguage(messages, settings),
+    sentiment,
     action: {
       toolName: 'transfer_to_human',
       arguments: {
@@ -453,24 +497,24 @@ function buildRequiredHandoff(
   }
 }
 
-function getImmediateHandoff(messages: ChatMessage[]): AgentReply | null {
+function getImmediateHandoff(chatInput: ChatInput): AgentReply | null {
+  const { messages } = chatInput
   const latestUserMessage = messages[messages.length - 1]?.text ?? ''
   if (HUMAN_REQUEST_PATTERN.test(latestUserMessage)) {
     return buildRequiredHandoff(
-      messages,
+      chatInput,
       'UNKNOWN',
       'Customer requested a human support teammate.',
+      'UNKNOWN',
     )
   }
 
-  if (
-    DAMAGE_REPORT_PATTERN.test(latestUserMessage) &&
-    !NEGATED_DAMAGE_PATTERN.test(latestUserMessage)
-  ) {
+  if (isDamageReport(latestUserMessage)) {
     return buildRequiredHandoff(
-      messages,
+      chatInput,
       'DAMAGED_ITEM',
       'Customer reported a damaged or defective product.',
+      'NEGATIVE',
     )
   }
 
@@ -566,7 +610,7 @@ export async function handleChatRequest(
     )
   }
 
-  const immediateHandoff = getImmediateHandoff(chatInput.messages)
+  const immediateHandoff = getImmediateHandoff(chatInput)
   if (immediateHandoff) {
     return jsonResponse({ success: true, data: immediateHandoff })
   }
@@ -718,7 +762,7 @@ export async function handleChatRequest(
     )
   }
 
-  let agentReply = validateAgentReply(modelOutput, chatInput.messages)
+  let agentReply = validateAgentReply(modelOutput, chatInput)
   if (!agentReply) {
     return jsonResponse(
       {
@@ -734,6 +778,7 @@ export async function handleChatRequest(
 
   if (
     (agentReply.intent === 'DAMAGED_ITEM' &&
+      !isAskingAboutDamagePolicy(chatInput.messages) &&
       agentReply.action?.toolName !== 'transfer_to_human') ||
     (agentReply.intent === 'UNKNOWN' &&
       agentReply.action?.toolName !== 'transfer_to_human')
@@ -743,9 +788,10 @@ export async function handleChatRequest(
         ? 'Customer reported a damaged or defective product.'
         : 'Customer asked about a policy that is not covered by the available information.'
     agentReply = buildRequiredHandoff(
-      chatInput.messages,
+      chatInput,
       agentReply.intent,
       reason,
+      agentReply.sentiment,
     )
   }
 

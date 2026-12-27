@@ -4,10 +4,22 @@ import {
   transfer_to_human,
 } from './orderTools.ts'
 import type { AgentReply, ProposedAction } from './chat.ts'
+import {
+  cancellationBlockedReply,
+  cancelledReply,
+  confirmCancellationReply,
+  DEFAULT_REPLY_STYLE,
+  handoffReply,
+  orderDetailsReply,
+  toolErrorReply,
+} from './replies.ts'
+import type { ReplyStyle } from './replies.ts'
 import type {
   CustomerIntent,
+  CustomerSentiment,
   HandoffRecord,
   Order,
+  ReplyLanguage,
   ToolName,
 } from './types.ts'
 
@@ -17,6 +29,8 @@ export interface ChatActionMetadata {
   orderId?: string
   customerVerified: boolean
   resolved: boolean
+  language?: ReplyLanguage
+  sentiment?: CustomerSentiment
 }
 
 export interface ChatActionResult {
@@ -65,6 +79,8 @@ export function executeChatAction(
   action: ProposedAction,
   intent: CustomerIntent,
   currentOrders: readonly Order[],
+  style: ReplyStyle = DEFAULT_REPLY_STYLE,
+  verifiedOrderId?: string,
 ): ChatActionResult {
   const orders = copyOrders(currentOrders)
 
@@ -72,7 +88,7 @@ export function executeChatAction(
     case 'get_order_details': {
       const result = get_order_details(action.arguments, orders)
       if (!result.success) {
-        return unchangedActionResult(result.error.message, orders, {
+        return unchangedActionResult(toolErrorReply(result.error.code, style), orders, {
           intent,
           toolUsed: 'get_order_details',
           customerVerified: false,
@@ -84,7 +100,7 @@ export function executeChatAction(
       if (intent === 'CANCEL_ORDER') {
         if (order.status !== 'Processing') {
           return unchangedActionResult(
-            `I verified ${order.id}, but its status is ${order.status}. Only Processing orders can be cancelled.`,
+            cancellationBlockedReply(order, style),
             orders,
             {
               intent,
@@ -96,7 +112,7 @@ export function executeChatAction(
           )
         }
         return unchangedActionResult(
-          `I verified ${order.id}. Its status is Processing. Would you like me to cancel it? Please confirm by replying, "Yes, please cancel it."`,
+          confirmCancellationReply(order, style),
           orders,
           {
             intent,
@@ -109,7 +125,7 @@ export function executeChatAction(
       }
 
       return unchangedActionResult(
-        `I verified ${order.id}. Item: ${order.item}. Status: ${order.status}. Order value: Rs. ${order.valueRupees.toLocaleString('en-IN')}. ${order.notes}`,
+        orderDetailsReply(order, style),
         orders,
         {
           intent,
@@ -123,7 +139,7 @@ export function executeChatAction(
     case 'cancel_order': {
       const result = cancel_order(action.arguments, orders)
       if (!result.success) {
-        return unchangedActionResult(result.error.message, orders, {
+        return unchangedActionResult(toolErrorReply(result.error.code, style), orders, {
           intent,
           toolUsed: 'cancel_order',
           customerVerified: false,
@@ -132,7 +148,7 @@ export function executeChatAction(
       }
 
       return {
-        assistantText: `Order ${result.data.id} has been cancelled. Its current status is ${result.data.status}.`,
+        assistantText: cancelledReply(result.data, style),
         orders,
         ordersChanged: true,
         handoff: null,
@@ -146,9 +162,23 @@ export function executeChatAction(
       }
     }
     case 'transfer_to_human': {
-      const result = transfer_to_human(action.arguments)
+      // Only name the customer once this conversation has verified their order.
+      const verifiedOrder = orders.find((order) => order.id === verifiedOrderId)
+      const isAboutVerifiedOrder =
+        verifiedOrder !== undefined &&
+        (action.arguments.orderId === undefined ||
+          action.arguments.orderId === verifiedOrder.id)
+      const result = transfer_to_human(
+        isAboutVerifiedOrder
+          ? {
+              ...action.arguments,
+              customerName: verifiedOrder.customerName,
+              orderId: verifiedOrder.id,
+            }
+          : action.arguments,
+      )
       if (!result.success) {
-        return unchangedActionResult(result.error.message, orders, {
+        return unchangedActionResult(toolErrorReply(result.error.code, style), orders, {
           intent,
           toolUsed: 'transfer_to_human',
           customerVerified: false,
@@ -157,8 +187,7 @@ export function executeChatAction(
       }
 
       return {
-        assistantText:
-          'I am preparing a simulated connection to a support teammate. This demo does not connect you to a live person.',
+        assistantText: handoffReply(style),
         orders,
         ordersChanged: false,
         handoff: result.data,
@@ -177,7 +206,10 @@ export function executeChatAction(
 export function replyToAgentMessage(
   agentReply: AgentReply,
   currentOrders: readonly Order[],
+  style: Omit<ReplyStyle, 'language'> = DEFAULT_REPLY_STYLE,
+  verifiedOrderId?: string,
 ): ChatActionResult {
+  const { language, sentiment } = agentReply
   if (agentReply.action === null) {
     return {
       assistantText: agentReply.reply,
@@ -189,13 +221,21 @@ export function replyToAgentMessage(
         toolUsed: null,
         customerVerified: false,
         resolved: isDirectReplyResolved(agentReply.intent, agentReply.reply),
+        language,
+        sentiment,
       },
     }
   }
 
-  return executeChatAction(
+  const result = executeChatAction(
     agentReply.action,
     agentReply.intent,
     currentOrders,
+    { ...style, language },
+    verifiedOrderId,
   )
+  return {
+    ...result,
+    callMetadata: { ...result.callMetadata, language, sentiment },
+  }
 }

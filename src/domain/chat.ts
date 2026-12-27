@@ -1,12 +1,26 @@
 import type {
   CallLanguage,
   CustomerIntent,
+  CustomerSentiment,
+  ReplyLanguage,
   ReplyLength,
   VoiceTone,
 } from './types.ts'
 
 export const MAX_CHAT_MESSAGES = 16
 export const MAX_CHAT_MESSAGE_LENGTH = 2000
+
+export const REPLY_LANGUAGES: readonly ReplyLanguage[] = [
+  'English',
+  'Hindi',
+  'Hinglish',
+]
+export const CUSTOMER_SENTIMENTS: readonly CustomerSentiment[] = [
+  'POSITIVE',
+  'NEUTRAL',
+  'NEGATIVE',
+  'UNKNOWN',
+]
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
@@ -51,5 +65,7 @@ export type ProposedAction =
 export interface AgentReply {
   reply: string
   intent: CustomerIntent
+  language: ReplyLanguage
+  sentiment: CustomerSentiment
   action: ProposedAction | null
 }

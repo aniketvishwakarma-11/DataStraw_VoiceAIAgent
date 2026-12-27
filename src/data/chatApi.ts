@@ -5,7 +5,11 @@ import type {
   ProposedAction,
 } from '../domain/chat.ts'
 import type { CustomerIntent } from '../domain/types.ts'
-import { MAX_CHAT_MESSAGES } from '../domain/chat.ts'
+import {
+  CUSTOMER_SENTIMENTS,
+  MAX_CHAT_MESSAGES,
+  REPLY_LANGUAGES,
+} from '../domain/chat.ts'
 
 export const CHAT_REQUEST_TIMEOUT_MS = 30_000
 const STATUS_REQUEST_TIMEOUT_MS = 15_000
@@ -161,11 +165,13 @@ function parseProposedAction(
 function parseAgentReply(value: unknown): AgentReply | null {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['reply', 'intent', 'action']) ||
+    !hasOnlyKeys(value, ['reply', 'intent', 'language', 'sentiment', 'action']) ||
     typeof value.reply !== 'string' ||
     value.reply.trim() === '' ||
     value.reply.length > 1200 ||
-    !isOneOf(value.intent, CUSTOMER_INTENTS)
+    !isOneOf(value.intent, CUSTOMER_INTENTS) ||
+    !isOneOf(value.language, REPLY_LANGUAGES) ||
+    !isOneOf(value.sentiment, CUSTOMER_SENTIMENTS)
   ) {
     return null
   }
@@ -181,6 +187,8 @@ function parseAgentReply(value: unknown): AgentReply | null {
   return {
     reply: value.reply.trim(),
     intent: value.intent,
+    language: value.language,
+    sentiment: value.sentiment,
     action,
   }
 }

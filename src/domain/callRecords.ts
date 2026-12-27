@@ -87,6 +87,11 @@ export function applyCallActionMetadata(
     resolutionStatus,
     toolsUsed,
     handedOffToHuman: record.handedOffToHuman || handoff !== null,
+    language: metadata.language ?? record.language,
+    customerSentiment:
+      metadata.sentiment && metadata.sentiment !== 'UNKNOWN'
+        ? metadata.sentiment
+        : record.customerSentiment,
   }
 }
 
@@ -140,8 +145,12 @@ function summarizeCall(record: CallRecord): string {
   const customerRequest = record.transcript.find(
     (entry) => entry.speaker === 'customer',
   )?.text
-  const lastReply = [...record.transcript]
-    .reverse()
+  // Skip silence check-ins and goodbyes, which follow the real answer.
+  const lastCustomerIndex = record.transcript.findLastIndex(
+    (entry) => entry.speaker === 'customer',
+  )
+  const lastReply = record.transcript
+    .slice(lastCustomerIndex + 1)
     .find((entry) => entry.speaker === 'aria')?.text
   const requestSummary = customerRequest
     ? `Customer asked: "${truncateSummaryPart(customerRequest)}".`

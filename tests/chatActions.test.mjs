@@ -15,6 +15,8 @@ test('displays ordinary agent replies without running a tool', () => {
     {
       reply: 'Orders over Rs. 499 ship free.',
       intent: 'SHIPPING',
+      language: 'English',
+      sentiment: 'NEUTRAL',
       action: null,
     },
     freshOrders(),
@@ -28,6 +30,8 @@ test('displays ordinary agent replies without running a tool', () => {
     toolUsed: null,
     customerVerified: false,
     resolved: true,
+    language: 'English',
+    sentiment: 'NEUTRAL',
   })
 })
 
@@ -36,6 +40,8 @@ test('does not mark a follow-up question as resolved without verified details', 
     {
       reply: 'Please share your order ID and phone digits?',
       intent: 'ORDER_STATUS',
+      language: 'English',
+      sentiment: 'NEUTRAL',
       action: null,
     },
     freshOrders(),
@@ -57,8 +63,8 @@ test('verified order lookup reveals details and asks before cancellation', () =>
   )
 
   assert.match(result.assistantText, /I verified ORD-103/)
-  assert.match(result.assistantText, /Would you like me to cancel it/)
-  assert.match(result.assistantText, /Yes, please cancel it/)
+  assert.match(result.assistantText, /Would you like me to cancel ORD-103/)
+  assert.match(result.assistantText, /say yes to confirm/)
   assert.equal(result.ordersChanged, false)
   assert.equal(result.orders.find((order) => order.id === 'ORD-103').status, 'Processing')
   assert.equal(orders.find((order) => order.id === 'ORD-103').status, 'Processing')
@@ -169,4 +175,56 @@ test('human handoff is labeled as simulated and retains its reason and summary',
   assert.equal(result.ordersChanged, false)
   assert.equal(result.callMetadata.toolUsed, 'transfer_to_human')
   assert.equal(result.callMetadata.resolved, false)
+})
+
+test('names the verified customer in a handoff, and only for their own order', () => {
+  const handoffFor = (orderId, verifiedOrderId) =>
+    executeChatAction(
+      {
+        toolName: 'transfer_to_human',
+        arguments: {
+          ...(orderId ? { orderId } : {}),
+          reason: 'Customer asked for a person',
+          summary: 'Needs help.',
+        },
+      },
+      'UNKNOWN',
+      freshOrders(),
+      undefined,
+      verifiedOrderId,
+    ).handoff
+
+  assert.equal(handoffFor(undefined, 'ORD-103').customerName, 'Ananya Patel')
+  assert.equal(handoffFor('ORD-103', 'ORD-103').customerName, 'Ananya Patel')
+  assert.equal(handoffFor('ORD-101', 'ORD-103').customerName, undefined)
+  assert.equal(handoffFor('ORD-103', undefined).customerName, undefined)
+})
+
+test('tool replies follow the language, tone and reply length', () => {
+  const reply = (style) =>
+    replyToAgentMessage(
+      {
+        reply: 'Checking.',
+        intent: 'ORDER_STATUS',
+        language: style.language,
+        sentiment: 'NEUTRAL',
+        action: {
+          toolName: 'get_order_details',
+          arguments: { orderId: 'ORD-101', phoneLastFour: '4321' },
+        },
+      },
+      freshOrders(),
+      { tone: style.tone, replyLength: style.replyLength },
+    ).assistantText
+  const base = { language: 'English', tone: 'Friendly', replyLength: 'Short' }
+
+  assert.match(reply({ ...base, language: 'Hindi' }), /आज 6 PM तक/)
+  assert.match(reply({ ...base, language: 'Hinglish' }), /Aaj 6 PM tak/)
+  assert.equal(
+    new Set(
+      ['Friendly', 'Formal', 'Empathetic'].map((tone) => reply({ ...base, tone })),
+    ).size,
+    3,
+  )
+  assert.ok(reply({ ...base, replyLength: 'Detailed' }).length > reply(base).length)
 })

@@ -30,6 +30,8 @@ test('posts the conversation and returns a validated Aria reply', async () => {
   const expectedReply = {
     reply: 'Please share your order ID and phone digits.',
     intent: 'ORDER_STATUS',
+    language: 'English',
+    sentiment: 'NEUTRAL',
     action: null,
   }
 
@@ -64,6 +66,8 @@ test('limits provider context to the most recent 16 chat turns', async () => {
       data: {
         reply: 'How else can I help?',
         intent: 'OTHER',
+        language: 'English',
+        sentiment: 'NEUTRAL',
         action: null,
       },
     })
@@ -80,6 +84,8 @@ test('rejects invalid returned action arguments before they reach tool dispatch'
     data: {
       reply: 'Checking that order.',
       intent: 'ORDER_STATUS',
+      language: 'English',
+      sentiment: 'NEUTRAL',
       action: {
         toolName: 'get_order_details',
         arguments: { orderId: 'ORD-103', phoneLastFour: 'not-digits' },

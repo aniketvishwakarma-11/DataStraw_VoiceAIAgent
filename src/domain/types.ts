@@ -44,6 +44,8 @@ export type ResolutionStatus =
   | 'UNRESOLVED'
   | 'HANDED_OFF'
 
+export type ReplyLanguage = 'English' | 'Hindi' | 'Hinglish'
+
 export type CallLanguage = 'English' | 'Hindi' | 'Hinglish' | 'Unknown'
 
 export type CustomerSentiment = 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'UNKNOWN'

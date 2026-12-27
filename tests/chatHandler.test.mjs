@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { SAMPLE_ORDERS } from '../src/data/sampleOrders.ts'
+import { confirmCancellationReply } from '../src/domain/replies.ts'
 import { handleChatRequest } from '../src/server/chatHandler.ts'
 
 const validInput = {
@@ -49,6 +51,8 @@ function makeProviderResponse(output, status = 200) {
 const noActionReply = {
   reply: 'Could you share your order ID and phone digits?',
   intent: 'ORDER_STATUS',
+  language: 'English',
+  sentiment: 'NEUTRAL',
   action: null,
 }
 
@@ -125,6 +129,8 @@ test('prepares an explicit human handoff without requiring the AI provider', asy
     reply:
       'A simulated handoff is being prepared for a support teammate. This demo does not connect you to a live person.',
     intent: 'UNKNOWN',
+    language: 'English',
+    sentiment: 'UNKNOWN',
     action: {
       toolName: 'transfer_to_human',
       arguments: {
@@ -277,11 +283,15 @@ test('sends policy context server-side and returns a validated model reply', asy
   ])
 
   const responseBody = await response.json()
-  assert.deepEqual(responseBody, { success: true, data: noActionReply })
+  // The manager fixed the language to Hindi, so the model's value is ignored.
+  assert.deepEqual(responseBody, {
+    success: true,
+    data: { ...noActionReply, language: 'Hindi' },
+  })
   assert.equal(JSON.stringify(responseBody).includes(apiKey), false)
 })
 
-test('accepts a structurally valid proposed lookup but rejects unsafe tool arguments', async () => {
+test('accepts a structurally valid proposed lookup and turns an unconfirmed cancellation into a lookup', async () => {
   const lookupReply = {
     reply: 'Let me check the order details.',
     intent: 'ORDER_STATUS',
@@ -315,8 +325,8 @@ test('accepts a structurally valid proposed lookup but rejects unsafe tool argum
     fetcher: async () => makeProviderResponse(unsafeCancellation),
   })
 
-  assert.equal(rejected.status, 502)
-  assert.equal((await rejected.json()).error.code, 'INVALID_AGENT_OUTPUT')
+  assert.equal(rejected.status, 200)
+  assert.deepEqual((await rejected.json()).data.action, lookupReply.action)
 })
 
 test('requires a clear affirmative reply to a cancellation-confirmation question', async () => {
@@ -324,7 +334,7 @@ test('requires a clear affirmative reply to a cancellation-confirmation question
     { role: 'user', text: 'I want to cancel ORD-103.' },
     {
       role: 'assistant',
-      text: 'The order is Processing. Would you like me to cancel it? Please confirm.',
+      text: 'ORD-103 is Processing. Would you like me to cancel it? Please confirm.',
     },
     { role: 'user', text: 'Yes, please cancel it.' },
   ]
@@ -349,6 +359,10 @@ test('requires a clear affirmative reply to a cancellation-confirmation question
   )
 
   assert.equal(accepted.status, 200)
+  assert.equal(
+    (await accepted.json()).data.action.toolName,
+    'cancel_order',
+  )
 
   const unconfirmed = await handleChatRequest(
     makeRequest({
@@ -361,10 +375,10 @@ test('requires a clear affirmative reply to a cancellation-confirmation question
     },
   )
 
-  assert.equal(unconfirmed.status, 502)
+  assert.equal(unconfirmed.status, 200)
   assert.equal(
-    (await unconfirmed.json()).error.code,
-    'INVALID_AGENT_OUTPUT',
+    (await unconfirmed.json()).data.action.toolName,
+    'get_order_details',
   )
 })
 
@@ -451,4 +465,84 @@ test('logs safe provider error details without exposing the API key to clients o
       },
     ],
   ])
+})
+
+async function proposeCancellation(question, answer) {
+  const response = await handleChatRequest(
+    makeRequest({
+      ...validInput,
+      messages: [
+        { role: 'user', text: 'cancel ORD-103, 1177' },
+        { role: 'assistant', text: question },
+        { role: 'user', text: answer },
+      ],
+    }),
+    {
+      apiKey: 'test-secret',
+      fetcher: async () =>
+        makeProviderResponse({
+          reply: 'Cancelling.',
+          intent: 'CANCEL_ORDER',
+          action: {
+            toolName: 'cancel_order',
+            arguments: {
+              orderId: 'ORD-103',
+              phoneLastFour: '1177',
+              customerConfirmed: true,
+            },
+          },
+        }),
+    },
+  )
+  return (await response.json()).data.action.toolName
+}
+
+test('accepts a clear yes to every confirmation question Aria can ask', async () => {
+  const order = SAMPLE_ORDERS.find(({ id }) => id === 'ORD-103')
+  for (const language of ['English', 'Hindi', 'Hinglish']) {
+    for (const tone of ['Friendly', 'Formal', 'Empathetic']) {
+      for (const replyLength of ['Short', 'Detailed']) {
+        const question = confirmCancellationReply(order, {
+          language,
+          tone,
+          replyLength,
+        })
+        assert.equal(
+          await proposeCancellation(question, 'haan'),
+          'cancel_order',
+          question,
+        )
+      }
+    }
+  }
+})
+
+test('does not cancel on a yes to a different question or a different order', async () => {
+  for (const question of [
+    'Are you still there?',
+    'Would you like me to cancel ORD-101? Please say yes to confirm.',
+  ]) {
+    assert.equal(await proposeCancellation(question, 'yes'), 'get_order_details')
+  }
+})
+
+test('separates damage reports from damage-policy and skin questions', async () => {
+  async function actionFor(text, intent = 'DAMAGED_ITEM') {
+    const response = await handleChatRequest(
+      makeRequest({ ...validInput, messages: [{ role: 'user', text }] }),
+      {
+        apiKey: 'test-secret',
+        fetcher: async () =>
+          makeProviderResponse({ reply: 'An answer.', intent, action: null }),
+      },
+    )
+    return (await response.json()).data.action?.toolName ?? null
+  }
+
+  assert.equal(await actionFor('What is your policy if an item arrives damaged?'), null)
+  assert.equal(await actionFor('मेरी स्किन खराब हो गई है', 'MEDICAL_ADVICE'), null)
+  assert.equal(await actionFor('I want a cream for someone with dry skin', 'OTHER'), null)
+  assert.equal(await actionFor('mera product toota hua aaya'), 'transfer_to_human')
+  assert.equal(await actionFor('My skin cream arrived broken'), 'transfer_to_human')
+  assert.equal(await actionFor('The cap came off in the box'), 'transfer_to_human')
 })
