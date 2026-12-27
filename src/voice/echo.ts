@@ -120,8 +120,13 @@ function findRepeatedWords(heard: string[], spoken: string[]): boolean[] {
 /**
  * Removes Aria's own words from the start of what the microphone heard and
  * returns what the customer said after them, or '' if it was all echo.
+ * Set startedWhileSpeaking when the sound began before Aria had finished.
  */
-export function removeEcho(heardText: string, spokenText: string): string {
+export function removeEcho(
+  heardText: string,
+  spokenText: string,
+  startedWhileSpeaking = false,
+): string {
   const heardWords = toWords(heardText)
   const heard = heardWords.map(soundKey)
   const spoken = toWords(spokenText).map(soundKey)
@@ -129,13 +134,17 @@ export function removeEcho(heardText: string, spokenText: string): string {
     return heardText
   }
 
-  // One or two words are echo only when they are the last thing Aria said.
+  // One or two words are echo when they are the last thing Aria said, or
+  // anything she said if they were heard over her voice.
   if (heard.length <= 2) {
-    const ending = spoken.slice(-heard.length)
-    return ending.length === heard.length &&
-      heard.every((word, index) => soundsAlike(word, ending[index]))
-      ? ''
-      : heardText
+    const lastStart = spoken.length - heard.length
+    const firstStart = startedWhileSpeaking ? 0 : Math.max(0, lastStart)
+    for (let start = firstStart; start <= lastStart; start += 1) {
+      if (heard.every((word, i) => soundsAlike(word, spoken[start + i]))) {
+        return ''
+      }
+    }
+    return heardText
   }
 
   const repeated = findRepeatedWords(heard, spoken)

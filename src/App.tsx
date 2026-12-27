@@ -82,6 +82,8 @@ interface PendingCallEnd {
 const SILENCE_TIMEOUT_MS = 10_000
 // Chrome can deliver Aria's own words a few seconds after she stops speaking.
 const ECHO_WINDOW_MS = 5_000
+// Speech this soon after Aria stops must have begun while she was talking.
+const OVERLAP_WINDOW_MS = 1_000
 
 type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking'
 
@@ -168,6 +170,7 @@ function App() {
   const speechRunIdRef = useRef(0)
   const speechTimeoutRef = useRef<number | null>(null)
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null)
+  const heardWhileSpeakingRef = useRef(false)
   const lastSpokenRef = useRef({ text: '', endedAt: 0 })
   const silenceTimerRef = useRef<number | null>(null)
   const hasCheckedInRef = useRef(false)
@@ -845,6 +848,7 @@ function App() {
     verifiedOrderIdRef.current = undefined
     hasCheckedInRef.current = false
     lastSpokenRef.current = { text: '', endedAt: 0 }
+    heardWhileSpeakingRef.current = false
     chatMessagesRef.current = []
     setChatMessages([])
     setHandoffRecord(null)
@@ -901,8 +905,22 @@ function App() {
       const { text: lastSpoken, endedAt } = lastSpokenRef.current
       const recentlySpoken =
         performance.now() - endedAt < ECHO_WINDOW_MS ? lastSpoken : ''
+      if (
+        voiceStateRef.current === 'speaking' ||
+        performance.now() - endedAt < OVERLAP_WINDOW_MS
+      ) {
+        heardWhileSpeakingRef.current = true
+      }
+      const startedWhileSpeaking = heardWhileSpeakingRef.current
+      if (finalParts.length > 0) {
+        heardWhileSpeakingRef.current = false
+      }
       const withoutEcho = (text: string) =>
-        [recentlySpoken, spokenTextRef.current].reduce(removeEcho, text)
+        [recentlySpoken, spokenTextRef.current].reduce(
+          (remaining, spoken) =>
+            removeEcho(remaining, spoken, startedWhileSpeaking),
+          text,
+        )
 
       setInterimTranscript(
         voiceStateRef.current === 'speaking'

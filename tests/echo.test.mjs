@@ -51,3 +51,12 @@ test('leaves real customer answers alone', () => {
     assert.equal(removeEcho(heard, spoken), heard, heard)
   }
 })
+
+test('drops a stray word from the middle of a sentence only if heard over it', () => {
+  const spoken = 'माफ़ कीजिए, मेरे पास इसकी जानकारी नहीं है। मैं आपको जोड़ रही हूँ।'
+  assert.equal(removeEcho('जानकारी', spoken, true), '')
+  assert.equal(removeEcho('jaankari nahi', spoken, true), '')
+  assert.equal(removeEcho('जानकारी', spoken), 'जानकारी')
+  assert.equal(removeEcho('रुको', spoken, true), 'रुको')
+  assert.equal(removeEcho('1177', spoken, true), '1177')
+})
