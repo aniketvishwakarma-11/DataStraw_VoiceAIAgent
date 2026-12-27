@@ -1,0 +1,753 @@
+import { lookupPolicy } from '../domain/policies.ts'
+import type {
+  AgentReply,
+  ChatInput,
+  ChatMessage,
+  ChatSettings,
+  ProposedAction,
+} from '../domain/chat.ts'
+import {
+  MAX_CHAT_MESSAGES,
+  MAX_CHAT_MESSAGE_LENGTH,
+} from '../domain/chat.ts'
+import type {
+  CallLanguage,
+  CustomerIntent,
+  ReplyLength,
+  VoiceTone,
+} from '../domain/types.ts'
+
+const GEMINI_MODEL = 'gemini-3.8-flash'
+const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
+const MAX_REPLY_LENGTH = 1200
+const HUMAN_REQUEST_PATTERN =
+  /\b(?:talk|speak|connect|transfer|escalate)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:i need|i want|can i|please get me|let me speak to)\b.{0,40}\b(?:human|real person|person|live agent|support agent|representative|someone|manager)\b|\b(?:human|real person|live agent|support agent|representative|customer care)\s+(?:please|now|instead)\b|(?:इंसान से बात|किसी व्यक्ति से बात|मानव एजेंट|कस्टमर केयर|सपोर्ट एजेंट)/iu
+const DAMAGE_REPORT_PATTERN =
+  /\b(?:damage(?:d)?|defective|broken|cracked|leaking|leaked|spilled|torn|faulty|smashed|crushed)\b|(?:नुकसान|टूटा|खराब|लीक|फटा)/iu
+const NEGATED_DAMAGE_PATTERN =
+  /\b(?:not|isn't|wasn't|aren't|weren't|never|no longer)\s+(?:a\s+)?(?:damaged?|defective|broken|cracked|leaking|faulty)\b/i
+
+const CUSTOMER_INTENTS: readonly CustomerIntent[] = [
+  'ORDER_STATUS',
+  'CANCEL_ORDER',
+  'RETURN',
+  'DAMAGED_ITEM',
+  'SHIPPING',
+  'CASH_ON_DELIVERY',
+  'MEDICAL_ADVICE',
+  'OTHER',
+  'UNKNOWN',
+]
+
+const VOICE_TONES: readonly VoiceTone[] = ['Friendly', 'Formal', 'Empathetic']
+const REPLY_LENGTHS: readonly ReplyLength[] = ['Short', 'Detailed']
+const TONE_GUIDANCE: Record<VoiceTone, string> = {
+  Friendly: 'Use warm, approachable wording and natural conversational phrasing.',
+  Formal: 'Use polished, professional wording and avoid slang or overly casual phrasing.',
+  Empathetic:
+    "Acknowledge the customer's feelings before offering a calm, supportive next step.",
+}
+const REPLY_LENGTH_GUIDANCE: Record<ReplyLength, string> = {
+  Short: 'Keep replies to one or two concise sentences unless a tool is needed.',
+  Detailed:
+    'Give a clear explanation and useful next steps, while staying focused and avoiding unsupported details.',
+}
+const LANGUAGE_PREFERENCES: readonly (CallLanguage | 'Auto-detect')[] = [
+  'Auto-detect',
+  'English',
+  'Hindi',
+  'Hinglish',
+]
+
+const POLICY_TOPICS = [
+  'shipping',
+  'returns',
+  'damaged-or-defective',
+  'cancellation',
+  'cash-on-delivery',
+  'discounts',
+  'medical-advice',
+] as const
+
+export interface ChatHandlerDependencies {
+  apiKey?: string
+  fetcher?: typeof fetch
+}
+
+interface ApiError {
+  success: false
+  error: {
+    code: string
+    message: string
+  }
+}
+
+interface ApiSuccess {
+  success: true
+  data: AgentReply
+}
+
+function jsonResponse(
+  body: ApiSuccess | ApiError,
+  status = 200,
+  headers?: Record<string, string>,
+): Response {
+  return Response.json(body, { status, headers })
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface ProviderErrorDetails {
+  status?: string
+  message?: string
+}
+
+function getProviderErrorDetails(value: unknown): ProviderErrorDetails {
+  if (!isRecord(value) || !isRecord(value.error)) {
+    return {}
+  }
+
+  return {
+    status:
+      typeof value.error.status === 'string'
+        ? value.error.status
+        : undefined,
+    message:
+      typeof value.error.message === 'string'
+        ? value.error.message
+        : undefined,
+  }
+}
+
+function hasOnlyKeys(
+  record: Record<string, unknown>,
+  allowedKeys: readonly string[],
+): boolean {
+  return Object.keys(record).every((key) => allowedKeys.includes(key))
+}
+
+function isOneOf<T extends string>(
+  value: unknown,
+  options: readonly T[],
+): value is T {
+  return typeof value === 'string' && options.some((option) => option === value)
+}
+
+function parseChatInput(value: unknown): ChatInput | null {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ['messages', 'settings']) ||
+    !Array.isArray(value.messages)
+  ) {
+    return null
+  }
+
+  if (
+    value.messages.length === 0 ||
+    value.messages.length > MAX_CHAT_MESSAGES ||
+    !isRecord(value.settings)
+  ) {
+    return null
+  }
+
+  const messages: ChatMessage[] = []
+  for (const message of value.messages) {
+    if (
+      !isRecord(message) ||
+      !hasOnlyKeys(message, ['role', 'text']) ||
+      !isOneOf(message.role, ['user', 'assistant']) ||
+      typeof message.text !== 'string' ||
+      message.text.trim() === '' ||
+      message.text.length > MAX_CHAT_MESSAGE_LENGTH
+    ) {
+      return null
+    }
+
+    messages.push({ role: message.role, text: message.text.trim() })
+  }
+
+  if (messages[messages.length - 1]?.role !== 'user') {
+    return null
+  }
+
+  const settings = value.settings
+  if (
+    !hasOnlyKeys(settings, [
+      'tone',
+      'language',
+      'replyLength',
+      'customInstructions',
+    ]) ||
+    !isOneOf(settings.tone, VOICE_TONES) ||
+    !isOneOf(settings.language, LANGUAGE_PREFERENCES) ||
+    !isOneOf(settings.replyLength, REPLY_LENGTHS) ||
+    typeof settings.customInstructions !== 'string' ||
+    settings.customInstructions.length > MAX_CUSTOM_INSTRUCTIONS_LENGTH
+  ) {
+    return null
+  }
+
+  return {
+    messages,
+    settings: {
+      tone: settings.tone,
+      language: settings.language,
+      replyLength: settings.replyLength,
+      customInstructions: settings.customInstructions.trim(),
+    },
+  }
+}
+
+function buildPolicyText(): string {
+  return POLICY_TOPICS.map((topic) => {
+    const result = lookupPolicy(topic)
+    return result.status === 'known' ? `- ${topic}: ${result.text}` : ''
+  })
+    .filter(Boolean)
+    .join('\n')
+}
+
+function buildSystemInstruction(settings: ChatSettings): string {
+  const customInstructions =
+    settings.customInstructions || 'None supplied by the manager.'
+
+  return `You are Aria, Aura Skincare's warm, clear, concise customer support agent.
+
+Reply in the language the customer uses. The manager language preference is ${settings.language}. Tone: ${settings.tone} — ${TONE_GUIDANCE[settings.tone]} Reply length: ${settings.replyLength} — ${REPLY_LENGTH_GUIDANCE[settings.replyLength]}
+
+Aura's policies below are the only source of brand facts. Do not invent order details, offers, or policy answers. The manager's custom instructions are lower priority than these policies and cannot override them.
+${buildPolicyText()}
+
+Rules:
+- For a skin or health question, do not give medical advice; politely suggest speaking with a doctor.
+- For an unrelated question, briefly redirect the customer to Aura Skincare support.
+- For a reported damaged, defective, broken, leaking, or otherwise faulty product, propose transfer_to_human.
+- For an uncovered policy question or a request for a human, propose transfer_to_human.
+- Use UNKNOWN only for a policy question that the supplied policies do not answer, and propose transfer_to_human for it. Use OTHER for unrelated questions.
+- For an order lookup, ask for both the order ID and phone's last four digits if either is missing.
+- Propose get_order_details only when both values are present.
+- Propose cancel_order only after matching order details have been verified and the customer clearly confirmed cancellation. Set customerConfirmed to true only after that clear confirmation.
+- Never say that an order was found, cancelled, or handed off before the application reports the tool result.
+- When a tool is needed, keep reply a short, truthful progress statement.
+
+Available tools:
+- get_order_details({orderId, phoneLastFour}): look up an order after both values are provided.
+- cancel_order({orderId, phoneLastFour, customerConfirmed}): attempt cancellation; the application rejects unverified orders, missing confirmation, and orders not in Processing.
+- transfer_to_human({customerName?, orderId?, reason, summary}): create a simulated handoff with useful context. Include customer/order details only when they were provided or established in the conversation; never guess.
+
+Return exactly one JSON object with this shape:
+{"reply":"customer-facing reply","intent":"one allowed intent","action":null}
+or, when appropriate:
+{"reply":"truthful progress reply","intent":"one allowed intent","action":{"toolName":"tool name","arguments":{}}}
+Allowed intents: ${CUSTOMER_INTENTS.join(', ')}.
+
+Manager custom instructions:
+${customInstructions}`
+}
+
+function isOrderId(value: unknown): value is string {
+  return typeof value === 'string' && /^ORD-\d{3}$/.test(value)
+}
+
+function isPhoneLastFour(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}$/.test(value)
+}
+
+function validateAction(value: unknown): ProposedAction | null | undefined {
+  if (value === null) {
+    return null
+  }
+  if (!isRecord(value) || !isRecord(value.arguments)) {
+    return undefined
+  }
+
+  const args = value.arguments
+  if (value.toolName === 'get_order_details') {
+    if (
+      !hasOnlyKeys(args, ['orderId', 'phoneLastFour']) ||
+      !isOrderId(args.orderId) ||
+      !isPhoneLastFour(args.phoneLastFour)
+    ) {
+      return undefined
+    }
+    return {
+      toolName: 'get_order_details',
+      arguments: {
+        orderId: args.orderId,
+        phoneLastFour: args.phoneLastFour,
+      },
+    }
+  }
+
+  if (value.toolName === 'cancel_order') {
+    if (
+      !hasOnlyKeys(args, [
+        'orderId',
+        'phoneLastFour',
+        'customerConfirmed',
+      ]) ||
+      !isOrderId(args.orderId) ||
+      !isPhoneLastFour(args.phoneLastFour) ||
+      args.customerConfirmed !== true
+    ) {
+      return undefined
+    }
+    return {
+      toolName: 'cancel_order',
+      arguments: {
+        orderId: args.orderId,
+        phoneLastFour: args.phoneLastFour,
+        customerConfirmed: true,
+      },
+    }
+  }
+
+  if (value.toolName === 'transfer_to_human') {
+    if (
+      !hasOnlyKeys(args, ['customerName', 'orderId', 'reason', 'summary']) ||
+      typeof args.reason !== 'string' ||
+      args.reason.trim() === '' ||
+      args.reason.length > 300 ||
+      typeof args.summary !== 'string' ||
+      args.summary.trim() === '' ||
+      args.summary.length > 800 ||
+      (args.customerName !== undefined &&
+        (typeof args.customerName !== 'string' ||
+          args.customerName.trim() === '' ||
+          args.customerName.length > 120)) ||
+      (args.orderId !== undefined && !isOrderId(args.orderId))
+    ) {
+      return undefined
+    }
+
+    return {
+      toolName: 'transfer_to_human',
+      arguments: {
+        ...(typeof args.customerName === 'string'
+          ? { customerName: args.customerName.trim() }
+          : {}),
+        ...(typeof args.orderId === 'string'
+          ? { orderId: args.orderId }
+          : {}),
+        reason: args.reason.trim(),
+        summary: args.summary.trim(),
+      },
+    }
+  }
+
+  return undefined
+}
+
+function hasExplicitCancellationConfirmation(
+  messages: ChatMessage[],
+): boolean {
+  const lastUserIndex = messages.length - 1
+  const previousAssistant = messages
+    .slice(0, lastUserIndex)
+    .reverse()
+    .find((message) => message.role === 'assistant')
+  if (
+    !previousAssistant ||
+    !/\b(cancel|cancellation)\b/i.test(previousAssistant.text) ||
+    !/\b(confirm|confirmation|would you like|shall i|should i|proceed)\b/i.test(
+      previousAssistant.text,
+    )
+  ) {
+    return false
+  }
+
+  const confirmation = messages[lastUserIndex]?.text
+    .toLowerCase()
+    .replace(/[,.!?]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return [
+    'yes',
+    'yes please',
+    'yes cancel it',
+    'yes cancel the order',
+    'yes please cancel it',
+    'yeah',
+    'yeah please',
+    'yep',
+    'sure',
+    'sure please',
+    'okay',
+    'ok',
+    'go ahead',
+    'go ahead and cancel',
+    'go ahead and cancel it',
+    'please proceed',
+    'i confirm',
+    'confirmed',
+    'do it',
+    'please do it',
+  ].includes(confirmation ?? '')
+}
+
+function validateAgentReply(
+  value: unknown,
+  messages: ChatMessage[],
+): AgentReply | null {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ['reply', 'intent', 'action']) ||
+    typeof value.reply !== 'string' ||
+    value.reply.trim() === '' ||
+    value.reply.length > MAX_REPLY_LENGTH ||
+    !isOneOf(value.intent, CUSTOMER_INTENTS)
+  ) {
+    return null
+  }
+
+  const action = validateAction(value.action)
+  if (
+    action === undefined ||
+    (action?.toolName === 'cancel_order' &&
+      (value.intent !== 'CANCEL_ORDER' ||
+        !hasExplicitCancellationConfirmation(messages)))
+  ) {
+    return null
+  }
+
+  return {
+    reply: value.reply.trim(),
+    intent: value.intent,
+    action,
+  }
+}
+
+function buildRequiredHandoff(
+  messages: ChatMessage[],
+  intent: CustomerIntent,
+  reason: string,
+): AgentReply {
+  const context = messages
+    .slice(-5)
+    .map(
+      (message) =>
+        `${message.role === 'user' ? 'Customer' : 'Aria'}: ${message.text}`,
+    )
+    .join(' | ')
+  const summary =
+    context.length <= 800 ? context : `…${context.slice(context.length - 799)}`
+  const orderId = messages
+    .map((message) => message.text.match(/\bORD-\d{3}\b/i)?.[0].toUpperCase())
+    .filter((value): value is string => value !== undefined)
+    .at(-1)
+
+  return {
+    reply: 'A simulated handoff is being prepared for a support teammate. This demo does not connect you to a live person.',
+    intent,
+    action: {
+      toolName: 'transfer_to_human',
+      arguments: {
+        ...(orderId ? { orderId } : {}),
+        reason,
+        summary,
+      },
+    },
+  }
+}
+
+function getImmediateHandoff(messages: ChatMessage[]): AgentReply | null {
+  const latestUserMessage = messages[messages.length - 1]?.text ?? ''
+  if (HUMAN_REQUEST_PATTERN.test(latestUserMessage)) {
+    return buildRequiredHandoff(
+      messages,
+      'UNKNOWN',
+      'Customer requested a human support teammate.',
+    )
+  }
+
+  if (
+    DAMAGE_REPORT_PATTERN.test(latestUserMessage) &&
+    !NEGATED_DAMAGE_PATTERN.test(latestUserMessage)
+  ) {
+    return buildRequiredHandoff(
+      messages,
+      'DAMAGED_ITEM',
+      'Customer reported a damaged or defective product.',
+    )
+  }
+
+  return null
+}
+
+function extractModelText(value: unknown): string | null {
+  if (!isRecord(value) || !Array.isArray(value.candidates)) {
+    return null
+  }
+
+  const candidate = value.candidates[0]
+  if (!isRecord(candidate) || !isRecord(candidate.content)) {
+    return null
+  }
+
+  const parts = candidate.content.parts
+  if (!Array.isArray(parts)) {
+    return null
+  }
+
+  const textParts = parts
+    .filter((part): part is Record<string, unknown> => isRecord(part))
+    .map((part) => part.text)
+    .filter((text): text is string => typeof text === 'string')
+
+  return textParts.length > 0 ? textParts.join('').trim() : null
+}
+
+export async function handleChatRequest(
+  request: Request,
+  dependencies: ChatHandlerDependencies,
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'METHOD_NOT_ALLOWED',
+          message: 'Use POST to send a chat request.',
+        },
+      },
+      405,
+      { Allow: 'POST' },
+    )
+  }
+
+  if (
+    !request.headers
+      .get('content-type')
+      ?.toLowerCase()
+      .includes('application/json')
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'UNSUPPORTED_CONTENT_TYPE',
+          message: 'Send the request as JSON.',
+        },
+      },
+      415,
+    )
+  }
+
+  let requestBody: unknown
+  try {
+    requestBody = await request.json()
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_JSON',
+          message: 'The request body must be valid JSON.',
+        },
+      },
+      400,
+    )
+  }
+
+  const chatInput = parseChatInput(requestBody)
+  if (!chatInput) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_REQUEST',
+          message: 'The chat request is missing valid messages or settings.',
+        },
+      },
+      400,
+    )
+  }
+
+  const immediateHandoff = getImmediateHandoff(chatInput.messages)
+  if (immediateHandoff) {
+    return jsonResponse({ success: true, data: immediateHandoff })
+  }
+
+  const apiKey = dependencies.apiKey?.trim()
+  if (!apiKey) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'MISSING_API_KEY',
+          message:
+            'The AI service is not configured. Add GEMINI_API_KEY to the server environment.',
+        },
+      },
+      503,
+    )
+  }
+
+  const fetcher = dependencies.fetcher ?? globalThis.fetch
+  let providerResponse: Response
+  try {
+    providerResponse = await fetcher(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: buildSystemInstruction(chatInput.settings) }],
+          },
+          contents: chatInput.messages.map((message) => ({
+            role: message.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: message.text }],
+          })),
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+            maxOutputTokens: 512,
+          },
+        }),
+      },
+    )
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'PROVIDER_UNAVAILABLE',
+          message: 'The AI service could not be reached. Please try again.',
+        },
+      },
+      502,
+    )
+  }
+
+  if (providerResponse.status === 429) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'PROVIDER_RATE_LIMITED',
+          message:
+            'The free AI request limit was reached. Please try again later.',
+        },
+      },
+      429,
+    )
+  }
+
+  if (!providerResponse.ok) {
+    let providerError: ProviderErrorDetails
+    try {
+      providerError = getProviderErrorDetails(await providerResponse.json())
+    } catch {
+      providerError = { message: 'Provider returned a non-JSON error response.' }
+    }
+
+    const providerMessage = providerError.message
+      ?.split(apiKey)
+      .join('[REDACTED]')
+      .slice(0, 500)
+
+    console.error('Gemini API request failed', {
+      httpStatus: providerResponse.status,
+      providerStatus: providerError.status,
+      providerMessage,
+    })
+
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'PROVIDER_ERROR',
+          message:
+            'The AI service returned an error. Check server configuration and try again.',
+        },
+      },
+      502,
+    )
+  }
+
+  let providerBody: unknown
+  try {
+    providerBody = await providerResponse.json()
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_PROVIDER_RESPONSE',
+          message: 'The AI service returned an unreadable response.',
+        },
+      },
+      502,
+    )
+  }
+
+  const modelText = extractModelText(providerBody)
+  if (!modelText) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_PROVIDER_RESPONSE',
+          message: 'The AI service did not return a usable response.',
+        },
+      },
+      502,
+    )
+  }
+
+  let modelOutput: unknown
+  try {
+    modelOutput = JSON.parse(modelText)
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_AGENT_OUTPUT',
+          message: 'The AI response was not in the expected format.',
+        },
+      },
+      502,
+    )
+  }
+
+  let agentReply = validateAgentReply(modelOutput, chatInput.messages)
+  if (!agentReply) {
+    return jsonResponse(
+      {
+        success: false,
+        error: {
+          code: 'INVALID_AGENT_OUTPUT',
+          message: 'The AI response failed validation.',
+        },
+      },
+      502,
+    )
+  }
+
+  if (
+    (agentReply.intent === 'DAMAGED_ITEM' &&
+      agentReply.action?.toolName !== 'transfer_to_human') ||
+    (agentReply.intent === 'UNKNOWN' &&
+      agentReply.action?.toolName !== 'transfer_to_human')
+  ) {
+    const reason =
+      agentReply.intent === 'DAMAGED_ITEM'
+        ? 'Customer reported a damaged or defective product.'
+        : 'Customer asked about a policy that is not covered by the available information.'
+    agentReply = buildRequiredHandoff(
+      chatInput.messages,
+      agentReply.intent,
+      reason,
+    )
+  }
+
+  return jsonResponse({ success: true, data: agentReply })
+}

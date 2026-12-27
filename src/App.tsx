@@ -1,0 +1,1574 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import {
+  checkChatServiceStatus,
+  ChatApiError,
+  sendChatMessage,
+} from './data/chatApi.ts'
+import type { ChatServiceStatus } from './data/chatApi.ts'
+import {
+  loadCallHistory,
+  MAX_SAVED_CALLS,
+  persistCallHistory,
+} from './data/callHistoryStore.ts'
+import {
+  loadDemoOrders,
+  persistDemoOrders,
+  resetDemoOrders,
+} from './data/orderStore.ts'
+import {
+  MAX_CUSTOM_INSTRUCTIONS_LENGTH,
+  loadVoiceSettings,
+  resetVoiceSettings,
+  saveVoiceSettings,
+} from './data/voiceSettingsStore.ts'
+import {
+  MAX_CHAT_MESSAGE_LENGTH,
+  type ChatMessage,
+} from './domain/chat.ts'
+import { replyToAgentMessage } from './domain/chatActions.ts'
+import {
+  appendCallTranscriptEntry,
+  applyCallActionMetadata,
+  createCallRecordDraft,
+  finalizeCallRecord,
+} from './domain/callRecords.ts'
+import { getManagerDashboardMetrics } from './domain/dashboardMetrics.ts'
+import type { CallRecord, HandoffRecord, VoiceSettings } from './domain/types.ts'
+import type { CallHistoryState } from './data/callHistoryStore.ts'
+import type { OrderStoreState } from './data/orderStore.ts'
+import {
+  getSpeechRecognitionConstructor,
+  getSpeechRecognitionErrorMessage,
+  getSpeechRecognitionLocale,
+  getSpeechOutputLocale,
+  shouldInterruptSpeech,
+} from './voice/speech.ts'
+import type {
+  SpeechRecognitionErrorEventLike,
+  SpeechRecognitionLike,
+} from './voice/speech.ts'
+import './App.css'
+
+interface ChatEntry extends ChatMessage {
+  id: string
+  responseTimeMs?: number
+}
+
+interface PendingCallEnd {
+  callId: string
+  endedAt: string
+  voiceSettings: VoiceSettings
+}
+
+type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking'
+
+const VOICE_STATE_LABELS: Record<VoiceState, string> = {
+  idle: 'Text chat ready',
+  listening: 'Listening',
+  thinking: 'Thinking',
+  speaking: 'Speaking',
+}
+
+function getVoiceId(voice: SpeechSynthesisVoice): string {
+  return voice.voiceURI || `${voice.name}::${voice.lang}`
+}
+
+function formatCallDate(value: string): string {
+  return new Date(value).toLocaleString()
+}
+
+function App() {
+  const [demoOrderState, setDemoOrderState] = useState<OrderStoreState>(() =>
+    loadDemoOrders(),
+  )
+  const [callHistoryState, setCallHistoryState] = useState<CallHistoryState>(
+    () => loadCallHistory(),
+  )
+  const [selectedCallId, setSelectedCallId] = useState<string | null>(null)
+  const [voiceSettingsState, setVoiceSettingsState] = useState(() =>
+    loadVoiceSettings(),
+  )
+  const [availableVoices, setAvailableVoices] = useState<
+    SpeechSynthesisVoice[]
+  >([])
+  const [chatMessages, setChatMessages] = useState<ChatEntry[]>([
+    {
+      id: 'welcome',
+      role: 'assistant',
+      text: "Hi, I'm Aria from Aura Skincare. How can I help you today?",
+    },
+  ])
+  const [draft, setDraft] = useState('')
+  const [isSending, setIsSending] = useState(false)
+  const [chatError, setChatError] = useState<string | null>(null)
+  const [handoffRecord, setHandoffRecord] = useState<HandoffRecord | null>(null)
+  const [isCallActive, setIsCallActive] = useState(false)
+  const [voiceState, setVoiceState] = useState<VoiceState>('idle')
+  const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [voicePreviewError, setVoicePreviewError] = useState<string | null>(
+    null,
+  )
+  const [chatServiceStatus, setChatServiceStatus] =
+    useState<ChatServiceStatus>({
+      state: 'checking',
+      message: 'Checking server-side AI configuration.',
+    })
+  const [interimTranscript, setInterimTranscript] = useState('')
+  const voiceSettings = voiceSettingsState.settings
+  const dashboardMetrics = getManagerDashboardMetrics(
+    callHistoryState.records,
+  )
+  const selectedCall = callHistoryState.records.find(
+    (record) => record.callId === selectedCallId,
+  )
+  const messageId = useRef(0)
+  const transcriptEnd = useRef<HTMLDivElement>(null)
+  const chatMessagesRef = useRef(chatMessages)
+  const demoOrderStateRef = useRef(demoOrderState)
+  const callHistoryStateRef = useRef(callHistoryState)
+  const activeCallRef = useRef<CallRecord | null>(null)
+  const pendingCallEndRef = useRef<PendingCallEnd | null>(null)
+  const callSequenceRef = useRef(0)
+  const voiceSettingsRef = useRef<VoiceSettings>(voiceSettings)
+  const availableVoicesRef = useRef<SpeechSynthesisVoice[]>([])
+  const isSendingRef = useRef(false)
+  const voiceCallActiveRef = useRef(false)
+  const voiceStateRef = useRef<VoiceState>('idle')
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const recognitionStartedRef = useRef(false)
+  const recognitionEverStartedRef = useRef(false)
+  const recognitionStartTimerRef = useRef<number | null>(null)
+  const processedResultIndexRef = useRef(0)
+  const recognitionRestartTimerRef = useRef<number | null>(null)
+  const spokenTextRef = useRef('')
+  const speechRunIdRef = useRef(0)
+
+  useEffect(() => {
+    let isMounted = true
+    void checkChatServiceStatus().then((status) => {
+      if (isMounted) {
+        setChatServiceStatus(status)
+      }
+    })
+    return () => {
+      isMounted = false
+    }
+  }, [])
+
+  useEffect(() => {
+    transcriptEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [chatMessages, isSending, interimTranscript])
+
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages
+  }, [chatMessages])
+
+  useEffect(() => {
+    demoOrderStateRef.current = demoOrderState
+  }, [demoOrderState])
+
+  useEffect(() => {
+    callHistoryStateRef.current = callHistoryState
+  }, [callHistoryState])
+
+  useEffect(() => {
+    const synthesis = window.speechSynthesis
+    if (!synthesis) {
+      return
+    }
+
+    function updateAvailableVoices() {
+      const voices = synthesis.getVoices()
+      availableVoicesRef.current = voices
+      setAvailableVoices(voices)
+    }
+
+    updateAvailableVoices()
+    synthesis.addEventListener('voiceschanged', updateAvailableVoices)
+    return () => {
+      synthesis.removeEventListener('voiceschanged', updateAvailableVoices)
+    }
+  }, [])
+
+  useEffect(
+    () => () => {
+      voiceCallActiveRef.current = false
+      if (recognitionRestartTimerRef.current !== null) {
+        window.clearTimeout(recognitionRestartTimerRef.current)
+      }
+      if (recognitionStartTimerRef.current !== null) {
+        window.clearTimeout(recognitionStartTimerRef.current)
+      }
+      if (recognitionRef.current && recognitionStartedRef.current) {
+        recognitionRef.current.stop()
+      }
+      window.speechSynthesis?.cancel()
+    },
+    [],
+  )
+
+  function handleResetDemoData() {
+    const resetState = resetDemoOrders()
+    demoOrderStateRef.current = resetState
+    setDemoOrderState(resetState)
+  }
+
+  function createCallId(): string {
+    const randomId = globalThis.crypto?.randomUUID?.()
+    if (randomId) {
+      return `CALL-${randomId}`
+    }
+
+    const sequence = callSequenceRef.current
+    callSequenceRef.current += 1
+    return `CALL-${Date.now()}-${sequence}`
+  }
+
+  function saveCompletedCall(
+    record: CallRecord,
+    endedAt = new Date().toISOString(),
+    settings = voiceSettingsRef.current,
+  ) {
+    if (!record.transcript.some((entry) => entry.speaker === 'customer')) {
+      return
+    }
+
+    const completedRecord = finalizeCallRecord(
+      record,
+      endedAt,
+      settings,
+    )
+    const retainedRecords = [
+      completedRecord,
+      ...callHistoryStateRef.current.records,
+    ].slice(0, MAX_SAVED_CALLS)
+    const saveResult = persistCallHistory(retainedRecords)
+    const nextState = saveResult.success
+      ? { records: saveResult.records, error: null }
+      : { records: retainedRecords, error: saveResult.error }
+
+    callHistoryStateRef.current = nextState
+    setCallHistoryState(nextState)
+    setSelectedCallId(completedRecord.callId)
+  }
+
+  function finalizePendingCallIfReady(callId: string | null) {
+    const pendingEnd = pendingCallEndRef.current
+    const activeCall = activeCallRef.current
+    if (
+      !callId ||
+      !pendingEnd ||
+      pendingEnd.callId !== callId ||
+      activeCall?.callId !== callId
+    ) {
+      return
+    }
+
+    pendingCallEndRef.current = null
+    activeCallRef.current = null
+    saveCompletedCall(activeCall, pendingEnd.endedAt, pendingEnd.voiceSettings)
+  }
+
+  function handleVoiceSettingsChange(patch: Partial<VoiceSettings>) {
+    const settings = { ...voiceSettingsRef.current, ...patch }
+    voiceSettingsRef.current = settings
+    const saveResult = saveVoiceSettings(settings)
+    setVoiceSettingsState({
+      settings,
+      error: saveResult.success ? null : saveResult.error,
+    })
+  }
+
+  function handleResetVoiceSettings() {
+    const resetState = resetVoiceSettings()
+    voiceSettingsRef.current = resetState.settings
+    setVoiceSettingsState(resetState)
+    setVoicePreviewError(null)
+  }
+
+  function previewVoice(voice: SpeechSynthesisVoice) {
+    if (
+      typeof window.speechSynthesis === 'undefined' ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      setVoicePreviewError('Speech preview is unavailable in this browser.')
+      return
+    }
+
+    setVoicePreviewError(null)
+    try {
+      const settings = voiceSettingsRef.current
+      const utterance = new SpeechSynthesisUtterance(
+        "Hello, I'm Aria from Aura Skincare.",
+      )
+      utterance.voice = voice
+      utterance.rate = settings.speed
+      utterance.lang = getSpeechOutputLocale(
+        utterance.text,
+        settings.language,
+      )
+      utterance.onerror = (event) => {
+        setVoicePreviewError(
+          `The browser could not preview this voice (${event.error}).`,
+        )
+      }
+      window.speechSynthesis.cancel()
+      window.speechSynthesis.speak(utterance)
+    } catch {
+      setVoicePreviewError('The browser could not start this voice preview.')
+    }
+  }
+
+  function updateVoiceState(nextState: VoiceState) {
+    voiceStateRef.current = nextState
+    setVoiceState(nextState)
+  }
+
+  function createChatEntry(
+    role: ChatMessage['role'],
+    text: string,
+    responseTimeMs?: number,
+  ): ChatEntry {
+    const id = `chat-message-${messageId.current}`
+    messageId.current += 1
+    return {
+      id,
+      role,
+      text,
+      ...(responseTimeMs !== undefined ? { responseTimeMs } : {}),
+    }
+  }
+
+  function cancelCurrentSpeech() {
+    speechRunIdRef.current += 1
+    spokenTextRef.current = ''
+    if (typeof window.speechSynthesis !== 'undefined') {
+      window.speechSynthesis.cancel()
+    }
+  }
+
+  function speakReply(text: string) {
+    if (!voiceCallActiveRef.current) {
+      return
+    }
+
+    if (
+      typeof window.speechSynthesis === 'undefined' ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      setVoiceError(
+        'Speech output is unavailable in this browser. You can continue by reading the text reply.',
+      )
+      updateVoiceState('listening')
+      return
+    }
+
+    const runId = speechRunIdRef.current + 1
+    speechRunIdRef.current = runId
+    spokenTextRef.current = text
+
+    try {
+      window.speechSynthesis.cancel()
+      const utterance = new SpeechSynthesisUtterance(text)
+      const settings = voiceSettingsRef.current
+      utterance.lang = getSpeechOutputLocale(
+        text,
+        settings.language,
+      )
+      utterance.rate = settings.speed
+      utterance.voice =
+        availableVoicesRef.current.find(
+          (voice) => getVoiceId(voice) === settings.voiceId,
+        ) ?? null
+      utterance.onstart = () => {
+        if (runId === speechRunIdRef.current && voiceCallActiveRef.current) {
+          updateVoiceState('speaking')
+        }
+      }
+      utterance.onend = () => {
+        if (runId === speechRunIdRef.current && voiceCallActiveRef.current) {
+          spokenTextRef.current = ''
+          updateVoiceState('listening')
+        }
+      }
+      utterance.onerror = (event) => {
+        if (
+          runId !== speechRunIdRef.current ||
+          !voiceCallActiveRef.current
+        ) {
+          return
+        }
+        spokenTextRef.current = ''
+        setVoiceError(
+          `The browser could not speak this reply (${event.error}). The text is still available in the conversation.`,
+        )
+        updateVoiceState('listening')
+      }
+      window.speechSynthesis.speak(utterance)
+    } catch {
+      spokenTextRef.current = ''
+      setVoiceError(
+        'The browser could not start spoken output. The text reply is still available.',
+      )
+      updateVoiceState('listening')
+    }
+  }
+
+  async function sendChatTurn(messageText: string): Promise<void> {
+    const text = messageText.trim()
+    if (text === '' || isSendingRef.current) {
+      return
+    }
+
+    const activeCall = activeCallRef.current
+    const callIdForTurn = activeCall?.callId ?? null
+    if (activeCall) {
+      activeCallRef.current = appendCallTranscriptEntry(
+        activeCall,
+        'customer',
+        text,
+        new Date().toISOString(),
+      )
+    }
+
+    const previousMessages = chatMessagesRef.current
+    const pendingMessages = [
+      ...previousMessages,
+      createChatEntry('user', text),
+    ]
+    chatMessagesRef.current = pendingMessages
+    setChatMessages(pendingMessages)
+    isSendingRef.current = true
+    setIsSending(true)
+    setChatError(null)
+    setHandoffRecord(null)
+    if (voiceCallActiveRef.current) {
+      updateVoiceState('thinking')
+    }
+    const requestStartedAt = performance.now()
+
+    try {
+      const agentReply = await sendChatMessage(
+        pendingMessages.map(({ role, text: currentText }) => ({
+          role,
+          text: currentText,
+        })),
+        {
+          tone: voiceSettingsRef.current.tone,
+          language: voiceSettingsRef.current.language,
+          replyLength: voiceSettingsRef.current.replyLength,
+          customInstructions: voiceSettingsRef.current.customInstructions,
+        },
+      )
+      const actionResult = replyToAgentMessage(
+        agentReply,
+        demoOrderStateRef.current.orders,
+      )
+      let assistantText = actionResult.assistantText
+      let callMetadata = actionResult.callMetadata
+
+      if (actionResult.ordersChanged) {
+        const storageResult = persistDemoOrders(actionResult.orders)
+        const nextOrderState = storageResult.success
+          ? { orders: actionResult.orders, error: null }
+          : { orders: actionResult.orders, error: storageResult.error }
+        demoOrderStateRef.current = nextOrderState
+        setDemoOrderState(nextOrderState)
+        if (!storageResult.success) {
+          assistantText +=
+            ' The status changed for this session, but it could not be saved in browser storage and may revert after refresh.'
+          callMetadata = { ...callMetadata, resolved: false }
+        }
+      }
+
+      if (actionResult.handoff) {
+        setHandoffRecord(actionResult.handoff)
+      }
+
+      const responseTimeMs = Math.max(0, performance.now() - requestStartedAt)
+      const currentCall = activeCallRef.current
+      if (callIdForTurn && currentCall?.callId === callIdForTurn) {
+        let updatedCall = appendCallTranscriptEntry(
+          currentCall,
+          'aria',
+          assistantText,
+          new Date().toISOString(),
+        )
+        updatedCall = applyCallActionMetadata(
+          updatedCall,
+          callMetadata,
+          actionResult.handoff,
+        )
+        activeCallRef.current = updatedCall
+      }
+
+      const nextMessages = [
+        ...pendingMessages,
+        createChatEntry('assistant', assistantText, responseTimeMs),
+      ]
+      chatMessagesRef.current = nextMessages
+      setChatMessages(nextMessages)
+      if (voiceCallActiveRef.current) {
+        speakReply(assistantText)
+      }
+    } catch (error) {
+      chatMessagesRef.current = previousMessages
+      setChatMessages(previousMessages)
+      setDraft(text)
+      setChatServiceStatus(
+        error instanceof ChatApiError && error.code === 'MISSING_API_KEY'
+          ? { state: 'missing', message: error.message }
+          : {
+              state: 'unavailable',
+              message:
+                error instanceof Error
+                  ? `AI service unavailable: ${error.message}`
+                  : 'AI service unavailable. Check the connection and retry.',
+            },
+      )
+      setChatError(
+        error instanceof Error
+          ? error.message
+          : 'The chat request failed unexpectedly. Please try again.',
+      )
+      if (voiceCallActiveRef.current) {
+        updateVoiceState('listening')
+      }
+    } finally {
+      finalizePendingCallIfReady(callIdForTurn)
+      isSendingRef.current = false
+      setIsSending(false)
+    }
+  }
+
+  function stopVoiceCall() {
+    voiceCallActiveRef.current = false
+    setIsCallActive(false)
+    updateVoiceState('idle')
+    setInterimTranscript('')
+    if (recognitionStartTimerRef.current !== null) {
+      window.clearTimeout(recognitionStartTimerRef.current)
+      recognitionStartTimerRef.current = null
+    }
+    speechRunIdRef.current += 1
+    spokenTextRef.current = ''
+
+    if (recognitionRestartTimerRef.current !== null) {
+      window.clearTimeout(recognitionRestartTimerRef.current)
+      recognitionRestartTimerRef.current = null
+    }
+
+    const recognition = recognitionRef.current
+    recognitionRef.current = null
+    if (recognition && recognitionStartedRef.current) {
+      recognitionStartedRef.current = false
+      try {
+        recognition.stop()
+      } catch {
+        setVoiceError(
+          'Speech recognition did not stop cleanly. Reload the page before starting another call.',
+        )
+      }
+    }
+
+    if (typeof window.speechSynthesis !== 'undefined') {
+      window.speechSynthesis.cancel()
+    }
+
+    const activeCall = activeCallRef.current
+    if (activeCall) {
+      if (isSendingRef.current) {
+        pendingCallEndRef.current = {
+          callId: activeCall.callId,
+          endedAt: new Date().toISOString(),
+          voiceSettings: { ...voiceSettingsRef.current },
+        }
+      } else {
+        activeCallRef.current = null
+        saveCompletedCall(activeCall)
+      }
+    }
+  }
+
+  function startRecognition(recognition: SpeechRecognitionLike) {
+    if (!voiceCallActiveRef.current || recognitionStartedRef.current) {
+      return
+    }
+
+    recognitionStartedRef.current = true
+    try {
+      recognition.start()
+    } catch {
+      recognitionStartedRef.current = false
+      setVoiceError(
+        'Speech recognition could not start. Check microphone permission and try starting the call again.',
+      )
+      stopVoiceCall()
+    }
+  }
+
+  function handleSpeechRecognitionError(
+    event: SpeechRecognitionErrorEventLike,
+  ) {
+    const message = getSpeechRecognitionErrorMessage(event.error)
+    if (!message) {
+      return
+    }
+
+    stopVoiceCall()
+    setVoiceError(message)
+  }
+
+  function startVoiceCall() {
+    setVoiceError(null)
+    const Recognition = getSpeechRecognitionConstructor(window)
+    if (!Recognition) {
+      setVoiceError(
+        'Speech recognition is not supported in this browser. Try a supported browser or continue with text chat.',
+      )
+      return
+    }
+    if (
+      typeof window.speechSynthesis === 'undefined' ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      setVoiceError(
+        'Speech output is not supported in this browser. Continue with text chat or use a supported browser.',
+      )
+      return
+    }
+
+    let recognition: SpeechRecognitionLike
+    try {
+      recognition = new Recognition()
+    } catch {
+      setVoiceError(
+        'The browser could not create a speech recognizer. Continue with text chat or try another browser.',
+      )
+      return
+    }
+    recognition.continuous = true
+    recognition.interimResults = true
+    recognition.maxAlternatives = 1
+    recognition.lang = getSpeechRecognitionLocale(
+      voiceSettingsRef.current.language,
+    )
+    pendingCallEndRef.current = null
+    activeCallRef.current = createCallRecordDraft(
+      createCallId(),
+      new Date().toISOString(),
+      voiceSettingsRef.current,
+    )
+    recognition.onstart = () => {
+      recognitionEverStartedRef.current = true
+      if (recognitionStartTimerRef.current !== null) {
+        window.clearTimeout(recognitionStartTimerRef.current)
+        recognitionStartTimerRef.current = null
+      }
+      if (
+        voiceCallActiveRef.current &&
+        voiceStateRef.current !== 'thinking' &&
+        voiceStateRef.current !== 'speaking'
+      ) {
+        updateVoiceState('listening')
+      }
+    }
+    recognition.onresult = (event) => {
+      const finalParts: string[] = []
+      const interimParts: string[] = []
+      let finalConfidence = 1
+      const firstNewResult = Math.max(
+        event.resultIndex,
+        processedResultIndexRef.current,
+      )
+
+      for (let index = firstNewResult; index < event.results.length; index += 1) {
+        const result = event.results[index]
+        const alternative = result[0]
+        const transcript = alternative.transcript.trim()
+        if (result.isFinal) {
+          processedResultIndexRef.current = index + 1
+          if (transcript !== '') {
+            finalParts.push(transcript)
+            const confidence = Number.isFinite(alternative.confidence)
+              ? alternative.confidence
+              : 0
+            finalConfidence = Math.min(
+              finalConfidence,
+              confidence,
+            )
+          }
+        } else if (transcript !== '') {
+          interimParts.push(transcript)
+        }
+      }
+
+      setInterimTranscript(
+        voiceStateRef.current === 'speaking' ? '' : interimParts.join(' '),
+      )
+      const finalText = finalParts.join(' ').trim()
+      if (!finalText || !voiceCallActiveRef.current || isSendingRef.current) {
+        return
+      }
+
+      if (voiceStateRef.current === 'speaking') {
+        if (
+          !shouldInterruptSpeech(
+            finalText,
+            spokenTextRef.current,
+            finalConfidence,
+          )
+        ) {
+          return
+        }
+        cancelCurrentSpeech()
+      }
+
+      void sendChatTurn(finalText)
+    }
+    recognition.onerror = handleSpeechRecognitionError
+    recognition.onend = () => {
+      recognitionStartedRef.current = false
+      processedResultIndexRef.current = 0
+      if (!voiceCallActiveRef.current) {
+        return
+      }
+      if (recognitionRestartTimerRef.current !== null) {
+        window.clearTimeout(recognitionRestartTimerRef.current)
+      }
+      recognitionRestartTimerRef.current = window.setTimeout(() => {
+        recognitionRestartTimerRef.current = null
+        startRecognition(recognition)
+      }, 300)
+    }
+
+    voiceCallActiveRef.current = true
+    setIsCallActive(true)
+    updateVoiceState('listening')
+    recognitionRef.current = recognition
+    recognitionEverStartedRef.current = false
+    recognitionStartTimerRef.current = window.setTimeout(() => {
+      recognitionStartTimerRef.current = null
+      if (
+        voiceCallActiveRef.current &&
+        !recognitionEverStartedRef.current
+      ) {
+        setVoiceError(
+          'The microphone did not become ready. Check browser permission, end the call, or continue with text chat.',
+        )
+        stopVoiceCall()
+      }
+    }, 15_000)
+    startRecognition(recognition)
+  }
+
+  function handleChatSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void sendChatTurn(draft)
+  }
+
+  return (
+    <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      <header className="topbar">
+        <a className="brand" href="/" aria-label="Aura Skincare support home">
+          <span className="brand-mark" aria-hidden="true">
+            A
+          </span>
+          <span>
+            <span className="brand-name">AURA SKINCARE</span>
+            <span className="brand-subtitle">Support studio</span>
+          </span>
+        </a>
+
+        <div className="build-status">
+          <span className="build-status-dot" aria-hidden="true" />
+          Demo workspace
+        </div>
+      </header>
+
+      <main className="main-content" id="main-content" tabIndex={-1}>
+        <section className="page-heading" aria-labelledby="page-title">
+          <div>
+            <p className="eyebrow">CUSTOMER SUPPORT</p>
+            <h1 id="page-title">Aria support workspace</h1>
+            <p className="page-description">
+              Try a text chat or browser-based voice call with Aura Skincare.
+            </p>
+            <p
+              className={`provider-status provider-status-${chatServiceStatus.state}`}
+              role="status"
+              aria-live="polite"
+            >
+              <strong>
+                AI service:{' '}
+                {chatServiceStatus.state === 'checking'
+                  ? 'Checking'
+                  : chatServiceStatus.state === 'configured'
+                    ? 'Configured'
+                    : chatServiceStatus.state === 'missing'
+                      ? 'Not configured'
+                      : 'Unavailable'}
+              </strong>{' '}
+              {chatServiceStatus.message}
+            </p>
+          </div>
+
+          <div className="call-state" role="status" aria-live="polite">
+            <span
+              className={`call-state-dot${isCallActive ? ' call-state-dot-active' : ''}`}
+              aria-hidden="true"
+            />
+            <span>
+              <span className="call-state-label">SESSION</span>
+              <strong>
+                {isCallActive
+                  ? VOICE_STATE_LABELS[voiceState]
+                  : VOICE_STATE_LABELS.idle}
+              </strong>
+            </span>
+          </div>
+        </section>
+
+        <div className="workspace-grid">
+          <section className="panel conversation-panel" aria-labelledby="conversation-title">
+            <div className="panel-heading conversation-heading">
+              <div>
+                <p className="eyebrow">VOICE AND TEXT SESSION</p>
+                <h2 id="conversation-title">Conversation</h2>
+              </div>
+              <span className="connection-badge chat-connection-badge">
+                <span className="connection-dot" aria-hidden="true" />
+                {isCallActive ? 'Voice call active' : 'Text support'}
+              </span>
+            </div>
+
+            <div
+              className="chat-transcript"
+              role="log"
+              aria-label="Conversation with Aria"
+              aria-live="polite"
+              aria-relevant="additions text"
+              aria-busy={isSending}
+            >
+              {chatMessages.map((message) => (
+                <article
+                  className={`chat-message chat-message-${message.role}`}
+                  key={message.id}
+                >
+                  <span className="chat-message-speaker">
+                    {message.role === 'assistant' ? 'Aria' : 'You'}
+                  </span>
+                  <p>{message.text}</p>
+                  {message.responseTimeMs !== undefined ? (
+                    <small className="chat-response-delay">
+                      Response time: {(message.responseTimeMs / 1000).toFixed(2)}s
+                    </small>
+                  ) : null}
+                </article>
+              ))}
+              {isSending ? (
+                <p className="chat-pending" role="status">
+                  {isCallActive ? 'Thinking…' : 'Aria is responding…'}
+                </p>
+              ) : null}
+              {isCallActive && interimTranscript ? (
+                <p className="speech-interim" aria-live="off">
+                  Hearing: {interimTranscript}
+                </p>
+              ) : null}
+              <div ref={transcriptEnd} />
+            </div>
+
+            {chatError ? (
+              <p className="chat-error" role="alert">
+                {chatError}
+                <span className="chat-error-recovery">
+                  Your message is still in the composer. Edit it or send it again when ready.
+                </span>
+              </p>
+            ) : null}
+
+            {voiceError ? (
+              <p className="voice-error" role="alert">
+                {voiceError}
+              </p>
+            ) : null}
+
+            {handoffRecord ? (
+              <div className="handoff-notice" role="status">
+                <strong>Simulated handoff prepared</strong>
+                <dl className="handoff-context">
+                  <div>
+                    <dt>Customer</dt>
+                    <dd>{handoffRecord.customerName ?? 'Not provided'}</dd>
+                  </div>
+                  <div>
+                    <dt>Order</dt>
+                    <dd>{handoffRecord.orderId ?? 'Not provided'}</dd>
+                  </div>
+                  <div>
+                    <dt>Reason</dt>
+                    <dd>{handoffRecord.reason}</dd>
+                  </div>
+                </dl>
+                <p><strong>Summary:</strong> {handoffRecord.summary}</p>
+                <small>
+                  This demo does not connect a live person. In a live system,
+                  this context would be shared with a support teammate.
+                </small>
+              </div>
+            ) : null}
+
+            <form
+              className="chat-composer"
+              onSubmit={handleChatSubmit}
+              aria-busy={isSending}
+            >
+              <label className="visually-hidden" htmlFor="chat-message">
+                Message Aria
+              </label>
+              <textarea
+                id="chat-message"
+                maxLength={MAX_CHAT_MESSAGE_LENGTH}
+                onChange={(event) => setDraft(event.target.value)}
+                placeholder="Write a message to Aria…"
+                required
+                rows={2}
+                value={draft}
+                disabled={isSending}
+              />
+              <div className="chat-composer-footer">
+                <p>For order help, Aria may ask for your order ID and phone digits.</p>
+                <button
+                  className="button button-primary"
+                  type="submit"
+                  disabled={isSending || draft.trim() === ''}
+                >
+                  {isSending ? 'Sending…' : 'Send message'}
+                </button>
+              </div>
+            </form>
+
+            <div className="voice-call-controls">
+              <div className="voice-call-buttons">
+                <button
+                  className="button button-primary"
+                  type="button"
+                  onClick={startVoiceCall}
+                  disabled={isCallActive || isSending}
+                >
+                  <span className="button-indicator" aria-hidden="true" />
+                  Start call
+                </button>
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  onClick={stopVoiceCall}
+                  disabled={!isCallActive}
+                >
+                  End call
+                </button>
+              </div>
+              <p className="voice-language-note">
+                Voice input and output depend on browser support and microphone
+                permission.
+              </p>
+            </div>
+          </section>
+
+          <aside className="side-column" aria-label="Support manager panels">
+            <section
+              className="panel dashboard-panel"
+              aria-labelledby="dashboard-title"
+            >
+              <div className="panel-heading">
+                <div>
+                  <p className="eyebrow">TEAM OVERVIEW</p>
+                  <h2 id="dashboard-title">Manager dashboard</h2>
+                </div>
+              </div>
+
+              <p className="dashboard-note">
+                Metrics summarize the latest {MAX_SAVED_CALLS} calls retained
+                in this browser. Handed-off and unresolved calls are listed
+                for follow-up.
+              </p>
+
+              {callHistoryState.error ? (
+                <p className="dashboard-error" role="alert">
+                  Dashboard data may be incomplete because call history could
+                  not be fully saved or loaded: {callHistoryState.error.message}
+                </p>
+              ) : null}
+
+              <div className="dashboard-metrics">
+                <div className="dashboard-metric">
+                  <span>Calls handled</span>
+                  <strong>{dashboardMetrics.callsHandled}</strong>
+                </div>
+                <div className="dashboard-metric">
+                  <span>Resolved</span>
+                  <strong>
+                    {dashboardMetrics.resolutionRatePercent === null
+                      ? '—'
+                      : `${dashboardMetrics.resolutionRatePercent}%`}
+                  </strong>
+                  <small>
+                    {dashboardMetrics.resolvedCalls} of{' '}
+                    {dashboardMetrics.callsHandled} calls
+                  </small>
+                </div>
+                <div className="dashboard-metric">
+                  <span>Needs follow-up</span>
+                  <strong>{dashboardMetrics.followUpCalls.length}</strong>
+                </div>
+              </div>
+
+              <section className="dashboard-section" aria-labelledby="top-reasons-title">
+                <h3 id="top-reasons-title">Top call reasons</h3>
+                {dashboardMetrics.topReasons.length > 0 ? (
+                  <ol className="dashboard-reason-list">
+                    {dashboardMetrics.topReasons.map(({ intent, count }) => (
+                      <li key={intent}>
+                        <span>{intent.replaceAll('_', ' ')}</span>
+                        <strong>{count}</strong>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="dashboard-empty">
+                    Call reasons will appear after completed calls are saved.
+                  </p>
+                )}
+              </section>
+
+              <section
+                className="dashboard-section"
+                aria-labelledby="follow-up-title"
+              >
+                <h3 id="follow-up-title">Calls needing follow-up</h3>
+                {dashboardMetrics.followUpCalls.length > 0 ? (
+                  <div className="dashboard-follow-up-list">
+                    {dashboardMetrics.followUpCalls.slice(0, 3).map((record) => (
+                      <button
+                        className="dashboard-follow-up"
+                        type="button"
+                        key={record.callId}
+                        onClick={() => setSelectedCallId(record.callId)}
+                        aria-label={`Review ${record.customerIntent.replaceAll('_', ' ')} call ${record.callId}, ${record.resolutionStatus.replaceAll('_', ' ')}`}
+                      >
+                        <span className="dashboard-follow-up-heading">
+                          <strong>
+                            {record.customerIntent.replaceAll('_', ' ')}
+                          </strong>
+                          <span>
+                            {record.resolutionStatus.replaceAll('_', ' ')}
+                          </span>
+                        </span>
+                        <small>
+                          {record.orderId ? `${record.orderId} · ` : ''}
+                          {formatCallDate(record.startedAt)}
+                        </small>
+                        <span className="dashboard-follow-up-summary">
+                          {record.callSummary}
+                        </span>
+                      </button>
+                    ))}
+                    {dashboardMetrics.followUpCalls.length > 3 ? (
+                      <p className="dashboard-empty">
+                        Showing the 3 most recent of{' '}
+                        {dashboardMetrics.followUpCalls.length} calls needing
+                        follow-up.
+                      </p>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="dashboard-empty">
+                    No saved calls currently need follow-up.
+                  </p>
+                )}
+              </section>
+            </section>
+
+            <section className="panel manager-panel" aria-labelledby="manager-title">
+              <div className="panel-heading">
+                <div>
+                  <p className="eyebrow">MANAGER</p>
+                  <h2 id="manager-title">Voice controls</h2>
+                </div>
+                <span className="panel-count">06</span>
+              </div>
+
+              <div className="manager-settings">
+                <label className="setting-field" htmlFor="speech-speed">
+                  <span className="setting-label-row">
+                    <span>Speech speed</span>
+                    <strong>{voiceSettings.speed.toFixed(1)}x</strong>
+                  </span>
+                  <input
+                    id="speech-speed"
+                    type="range"
+                    min="0.7"
+                    max="1.3"
+                    step="0.1"
+                    value={voiceSettings.speed}
+                    onChange={(event) =>
+                      handleVoiceSettingsChange({
+                        speed: Number(event.currentTarget.value),
+                      })
+                    }
+                  />
+                  <small>Applies to the next spoken reply.</small>
+                </label>
+
+                <label className="setting-field" htmlFor="voice-tone">
+                  Response tone
+                  <select
+                    id="voice-tone"
+                    value={voiceSettings.tone}
+                    onChange={(event) => {
+                      const value = event.currentTarget.value
+                      if (
+                        value === 'Friendly' ||
+                        value === 'Formal' ||
+                        value === 'Empathetic'
+                      ) {
+                        handleVoiceSettingsChange({ tone: value })
+                      }
+                    }}
+                  >
+                    <option value="Friendly">Friendly</option>
+                    <option value="Formal">Formal</option>
+                    <option value="Empathetic">Empathetic</option>
+                  </select>
+                  <small>Changes the wording of Aria's next reply.</small>
+                </label>
+
+                <label className="setting-field" htmlFor="system-voice">
+                  System voice
+                  <select
+                    id="system-voice"
+                    value={
+                      voiceSettings.voiceId === '' ||
+                      availableVoices.some(
+                        (voice) =>
+                          getVoiceId(voice) === voiceSettings.voiceId,
+                      )
+                        ? voiceSettings.voiceId
+                        : ''
+                    }
+                    onChange={(event) => {
+                      const value = event.currentTarget.value
+                      if (
+                        value === '' ||
+                        availableVoices.some(
+                          (voice) => getVoiceId(voice) === value,
+                        )
+                      ) {
+                        handleVoiceSettingsChange({ voiceId: value })
+                      }
+                    }}
+                  >
+                    <option value="">Browser default</option>
+                    {availableVoices.map((voice) => (
+                      <option key={getVoiceId(voice)} value={getVoiceId(voice)}>
+                        {voice.name} ({voice.lang})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {availableVoices.length > 0 ? (
+                  <div className="voice-preview-section">
+                    <span className="setting-field-label">
+                      Preview available voices
+                    </span>
+                    <div className="voice-preview-list">
+                      {availableVoices.slice(0, 2).map((voice) => (
+                        <div
+                          className="voice-preview-row"
+                          key={getVoiceId(voice)}
+                        >
+                          <span>
+                            <strong>{voice.name}</strong>
+                            <small>{voice.lang}</small>
+                          </span>
+                          <button
+                            className="preview-button"
+                            type="button"
+                            onClick={() => previewVoice(voice)}
+                            disabled={isCallActive}
+                            aria-label={`Preview ${voice.name} voice`}
+                          >
+                            Preview
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    {availableVoices.length < 2 ? (
+                      <small className="setting-help">
+                        Only one system voice is available in this browser.
+                      </small>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="setting-help">
+                    No system voices are currently available. The browser
+                    default will be used if speech output is supported.
+                  </p>
+                )}
+
+                {voiceSettings.voiceId !== '' &&
+                !availableVoices.some(
+                  (voice) => getVoiceId(voice) === voiceSettings.voiceId,
+                ) ? (
+                  <p className="setting-help" role="status">
+                    The saved voice is unavailable here; the browser default
+                    will be used.
+                  </p>
+                ) : null}
+
+                {voicePreviewError ? (
+                  <p className="settings-error" role="alert">
+                    {voicePreviewError}
+                  </p>
+                ) : null}
+
+                <label className="setting-field" htmlFor="reply-language">
+                  Language preference
+                  <select
+                    id="reply-language"
+                    value={voiceSettings.language}
+                    onChange={(event) => {
+                      const value = event.currentTarget.value
+                      if (
+                        value === 'Auto-detect' ||
+                        value === 'English' ||
+                        value === 'Hindi' ||
+                        value === 'Hinglish'
+                      ) {
+                        handleVoiceSettingsChange({ language: value })
+                      }
+                    }}
+                  >
+                    <option value="Auto-detect">Auto-detect</option>
+                    <option value="English">English</option>
+                    <option value="Hindi">Hindi</option>
+                    <option value="Hinglish">Hinglish (best effort)</option>
+                  </select>
+                  <small>
+                    Speech recognition uses the selected language when the next
+                    call starts. Hinglish uses English (India) recognition.
+                  </small>
+                </label>
+
+                <label className="setting-field" htmlFor="reply-length">
+                  Reply length
+                  <select
+                    id="reply-length"
+                    value={voiceSettings.replyLength}
+                    onChange={(event) => {
+                      const value = event.currentTarget.value
+                      if (value === 'Short' || value === 'Detailed') {
+                        handleVoiceSettingsChange({ replyLength: value })
+                      }
+                    }}
+                  >
+                    <option value="Short">Short</option>
+                    <option value="Detailed">Detailed</option>
+                  </select>
+                </label>
+
+                <label
+                  className="setting-field"
+                  htmlFor="custom-instructions"
+                >
+                  Custom instructions
+                  <textarea
+                    id="custom-instructions"
+                    maxLength={MAX_CUSTOM_INSTRUCTIONS_LENGTH}
+                    rows={3}
+                    value={voiceSettings.customInstructions}
+                    onChange={(event) =>
+                      handleVoiceSettingsChange({
+                        customInstructions: event.currentTarget.value,
+                      })
+                    }
+                    placeholder="Optional guidance for Aria's replies"
+                  />
+                  <small>
+                    {voiceSettings.customInstructions.length}/
+                    {MAX_CUSTOM_INSTRUCTIONS_LENGTH} characters. Aura policies
+                    always take priority.
+                  </small>
+                </label>
+
+                {voiceSettingsState.error ? (
+                  <p className="settings-error" role="alert">
+                    {voiceSettingsState.error.message}
+                  </p>
+                ) : null}
+
+                <button
+                  className="button button-secondary settings-reset-button"
+                  type="button"
+                  onClick={handleResetVoiceSettings}
+                >
+                  Reset voice settings
+                </button>
+              </div>
+
+              <p className="panel-note">
+                Settings are saved in this browser. Speed and voice apply to
+                the next spoken reply; tone, language, reply length, and
+                instructions go with the next message.
+              </p>
+            </section>
+
+            <section className="panel history-panel" aria-labelledby="history-title">
+              <div className="panel-heading">
+                <div>
+                  <p className="eyebrow">RECENT ACTIVITY</p>
+                  <h2 id="history-title">Call history</h2>
+                </div>
+                <span className="history-count">
+                  {callHistoryState.records.length}{' '}
+                  {callHistoryState.records.length === 1 ? 'call' : 'calls'}
+                </span>
+              </div>
+
+              <p className="history-storage-note">
+                {callHistoryState.error
+                  ? 'Call history storage needs attention.'
+                  : 'Completed calls are saved in this browser.'}{' '}
+                The newest {MAX_SAVED_CALLS} calls are kept; sentiment is not
+                automatically inferred.
+              </p>
+
+              {callHistoryState.error ? (
+                <p className="storage-error" role="alert">
+                  {callHistoryState.error.message}
+                </p>
+              ) : null}
+
+              {callHistoryState.records.length > 0 ? (
+                <div className="history-record-list" aria-label="Saved calls">
+                  {callHistoryState.records.map((record) => (
+                    <button
+                      className={`history-record${selectedCallId === record.callId ? ' history-record-selected' : ''}`}
+                      type="button"
+                      key={record.callId}
+                      aria-pressed={selectedCallId === record.callId}
+                      onClick={() => setSelectedCallId(record.callId)}
+                    >
+                      <span className="history-record-heading">
+                        <strong>
+                          {record.customerIntent.replaceAll('_', ' ')}
+                        </strong>
+                        <span>{record.resolutionStatus.replaceAll('_', ' ')}</span>
+                      </span>
+                      <small>{formatCallDate(record.startedAt)}</small>
+                      <span className="history-record-summary">
+                        {record.callSummary}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="history-empty">
+                  <span className="history-mark" aria-hidden="true">—</span>
+                  <p>
+                    Completed voice calls with a customer message will appear
+                    here.
+                  </p>
+                </div>
+              )}
+
+              {selectedCall ? (
+                <article className="history-detail">
+                  <div className="history-detail-heading">
+                    <div>
+                      <p className="eyebrow">SAVED CALL</p>
+                      <h3>{selectedCall.callId}</h3>
+                    </div>
+                    <button
+                      className="preview-button"
+                      type="button"
+                      onClick={() => setSelectedCallId(null)}
+                    >
+                      Close details
+                    </button>
+                  </div>
+
+                  <dl className="call-detail-grid">
+                    <div>
+                      <dt>Intent</dt>
+                      <dd>{selectedCall.customerIntent.replaceAll('_', ' ')}</dd>
+                    </div>
+                    <div>
+                      <dt>Order</dt>
+                      <dd>{selectedCall.orderId ?? 'Not recorded'}</dd>
+                    </div>
+                    <div>
+                      <dt>Customer verified</dt>
+                      <dd>{selectedCall.customerVerified ? 'Yes' : 'No'}</dd>
+                    </div>
+                    <div>
+                      <dt>Resolution</dt>
+                      <dd>{selectedCall.resolutionStatus.replaceAll('_', ' ')}</dd>
+                    </div>
+                    <div>
+                      <dt>Tools used</dt>
+                      <dd>{selectedCall.toolsUsed.join(', ') || 'None'}</dd>
+                    </div>
+                    <div>
+                      <dt>Human handoff</dt>
+                      <dd>
+                        {selectedCall.handedOffToHuman
+                          ? 'Simulated handoff prepared'
+                          : 'No'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Language</dt>
+                      <dd>{selectedCall.language}</dd>
+                    </div>
+                    <div>
+                      <dt>Customer sentiment</dt>
+                      <dd>{selectedCall.customerSentiment}</dd>
+                    </div>
+                    <div className="call-detail-wide">
+                      <dt>Voice settings</dt>
+                      <dd>
+                        {selectedCall.voiceSettings.speed.toFixed(1)}x ·{' '}
+                        {selectedCall.voiceSettings.tone} ·{' '}
+                        {selectedCall.voiceSettings.replyLength} ·{' '}
+                        {selectedCall.voiceSettings.language} ·{' '}
+                        {selectedCall.voiceSettings.voiceId || 'Browser default'}
+                      </dd>
+                    </div>
+                    <div className="call-detail-wide">
+                      <dt>Call summary</dt>
+                      <dd>{selectedCall.callSummary}</dd>
+                    </div>
+                    <div className="call-detail-wide">
+                      <dt>Started</dt>
+                      <dd>{formatCallDate(selectedCall.startedAt)}</dd>
+                    </div>
+                    {selectedCall.endedAt ? (
+                      <div className="call-detail-wide">
+                        <dt>Ended</dt>
+                        <dd>{formatCallDate(selectedCall.endedAt)}</dd>
+                      </div>
+                    ) : null}
+                  </dl>
+
+                  <h3 className="history-transcript-title">Transcript</h3>
+                  <ol className="history-transcript">
+                    {selectedCall.transcript.map((entry) => (
+                      <li
+                        className={`history-transcript-entry history-transcript-${entry.speaker}`}
+                        key={entry.id}
+                      >
+                        <div>
+                          <strong>
+                            {entry.speaker === 'aria' ? 'Aria' : 'Customer'}
+                          </strong>
+                          <time dateTime={entry.timestamp}>
+                            {formatCallDate(entry.timestamp)}
+                          </time>
+                        </div>
+                        <p>{entry.text}</p>
+                      </li>
+                    ))}
+                  </ol>
+                </article>
+              ) : null}
+            </section>
+          </aside>
+        </div>
+
+        <section
+          className="panel sample-orders-panel"
+          aria-labelledby="sample-orders-title"
+        >
+          <div className="sample-orders-heading">
+            <div>
+              <p className="eyebrow">TEST HELPER</p>
+              <h2 id="sample-orders-title">Sample orders</h2>
+              <p className="sample-orders-description">
+                Use these details to try order verification. Phone digits shown
+                are the last four.
+              </p>
+            </div>
+            <button
+              className="button button-secondary reset-button"
+              type="button"
+              onClick={handleResetDemoData}
+            >
+              Reset demo data
+            </button>
+          </div>
+
+          {demoOrderState.error ? (
+            <p className="storage-error" role="alert">
+              {demoOrderState.error.message}
+            </p>
+          ) : (
+            <p className="storage-note" role="status">
+              Order status changes use this browser's storage. Use only the
+              fictional sample data for this demo.
+            </p>
+          )}
+
+          <div className="order-table-scroll">
+            <table className="order-table">
+              <caption className="visually-hidden">
+                Aura Skincare sample orders and phone verification digits
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Order ID</th>
+                  <th scope="col">Customer</th>
+                  <th scope="col">Phone (last 4)</th>
+                  <th scope="col">Item</th>
+                  <th scope="col">Value</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {demoOrderState.orders.map((order) => (
+                  <tr key={order.id}>
+                    <td className="order-id">{order.id}</td>
+                    <td>{order.customerName}</td>
+                    <td className="phone-digits">{order.phoneLastFour}</td>
+                    <td>{order.item}</td>
+                    <td>Rs. {order.valueRupees.toLocaleString('en-IN')}</td>
+                    <td>
+                      <span className="order-status">{order.status}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <footer className="page-footer">
+          <span className="footer-mark" aria-hidden="true">A</span>
+          <span>Aura Skincare support workspace</span>
+          <span className="footer-separator" aria-hidden="true">/</span>
+          <span>
+            Voice availability depends on your browser and microphone permission.
+          </span>
+        </footer>
+      </main>
+    </div>
+  )
+}
+
+export default App

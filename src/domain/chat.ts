@@ -1,0 +1,55 @@
+import type {
+  CallLanguage,
+  CustomerIntent,
+  ReplyLength,
+  VoiceTone,
+} from './types.ts'
+
+export const MAX_CHAT_MESSAGES = 16
+export const MAX_CHAT_MESSAGE_LENGTH = 2000
+
+export interface ChatMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
+
+export interface ChatSettings {
+  tone: VoiceTone
+  language: CallLanguage | 'Auto-detect'
+  replyLength: ReplyLength
+  customInstructions: string
+}
+
+export interface ChatInput {
+  messages: ChatMessage[]
+  settings: ChatSettings
+}
+
+export type ProposedAction =
+  | {
+      toolName: 'get_order_details'
+      arguments: { orderId: string; phoneLastFour: string }
+    }
+  | {
+      toolName: 'cancel_order'
+      arguments: {
+        orderId: string
+        phoneLastFour: string
+        customerConfirmed: true
+      }
+    }
+  | {
+      toolName: 'transfer_to_human'
+      arguments: {
+        customerName?: string
+        orderId?: string
+        reason: string
+        summary: string
+      }
+    }
+
+export interface AgentReply {
+  reply: string
+  intent: CustomerIntent
+  action: ProposedAction | null
+}

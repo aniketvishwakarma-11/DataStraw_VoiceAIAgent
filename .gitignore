@@ -1,0 +1,13 @@
+/phase.md
+/rules-localproject.md
+/answers.md
+node_modules
+dist
+dist-ssr
+*.local
+*.log
+npm-debug.log*
+.env
+.env.*
+!.env.example
+.vercel
