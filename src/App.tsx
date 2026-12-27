@@ -188,10 +188,7 @@ function App() {
 
   useEffect(() => {
     // Scroll only the chat, never the page around it.
-    transcriptBox.current?.scrollTo({
-      top: transcriptBox.current.scrollHeight,
-      behavior: 'smooth',
-    })
+    transcriptBox.current?.scrollTo({ top: transcriptBox.current.scrollHeight })
   }, [chatMessages, isSending, interimTranscript, handoffRecord, chatError, voiceError])
 
   useEffect(() => {
