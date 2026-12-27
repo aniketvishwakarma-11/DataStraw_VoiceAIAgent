@@ -2,7 +2,7 @@ import {
   asksToCancelOrder,
   isClearYes,
 } from '../domain/cancellationConfirmation.ts'
-import { resolveReplyLanguage } from '../domain/language.ts'
+import { hasDevanagari, resolveReplyLanguage } from '../domain/language.ts'
 import { lookupPolicy } from '../domain/policies.ts'
 import type {
   AgentReply,
@@ -25,7 +25,12 @@ import type {
   VoiceTone,
 } from '../domain/types.ts'
 
-const GEMINI_MODEL = 'gemini-3.8-flash'
+// Lite models answer fast enough for a call. The second is tried only when the
+// first is busy, out of quota or slow. Both fit in the browser's 30s limit.
+const GEMINI_MODELS = [
+  { name: 'gemini-3.1-flash-lite', timeoutMs: 6_000 },
+  { name: 'gemini-3.5-flash-lite', timeoutMs: 12_000 },
+] as const
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 500
 const MAX_REPLY_LENGTH = 1200
 const HUMAN_REQUEST_PATTERN =
@@ -442,6 +447,8 @@ function validateAgentReply(
     intent: value.intent,
     language:
       settings.language === 'Auto-detect' &&
+      // Hindi script is certain, so it does not depend on the model's label.
+      !hasDevanagari(messages.at(-1)?.text ?? '') &&
       isOneOf(value.language, REPLY_LANGUAGES)
         ? value.language
         : getReplyLanguage(messages, settings),
@@ -544,6 +551,53 @@ function extractModelText(value: unknown): string | null {
   return textParts.length > 0 ? textParts.join('').trim() : null
 }
 
+/** Returns the last response received, or null if no model could be reached. */
+async function requestGemini(
+  chatInput: ChatInput,
+  apiKey: string,
+  fetcher: typeof fetch,
+): Promise<Response | null> {
+  const body = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: buildSystemInstruction(chatInput.settings) }],
+    },
+    contents: chatInput.messages.map((message) => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.text }],
+    })),
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.2,
+      maxOutputTokens: 1024,
+    },
+  })
+
+  let lastResponse: Response | null = null
+  for (const model of GEMINI_MODELS) {
+    try {
+      const response = await fetcher(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model.name}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body,
+          signal: AbortSignal.timeout(model.timeoutMs),
+        },
+      )
+      lastResponse = response
+      if (response.status !== 429 && response.status < 500) {
+        return response
+      }
+    } catch {
+      console.error('Gemini model could not be reached', { model: model.name })
+    }
+  }
+  return lastResponse
+}
+
 export async function handleChatRequest(
   request: Request,
   dependencies: ChatHandlerDependencies,
@@ -630,34 +684,12 @@ export async function handleChatRequest(
     )
   }
 
-  const fetcher = dependencies.fetcher ?? globalThis.fetch
-  let providerResponse: Response
-  try {
-    providerResponse = await fetcher(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: buildSystemInstruction(chatInput.settings) }],
-          },
-          contents: chatInput.messages.map((message) => ({
-            role: message.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: message.text }],
-          })),
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.2,
-            maxOutputTokens: 512,
-          },
-        }),
-      },
-    )
-  } catch {
+  const providerResponse = await requestGemini(
+    chatInput,
+    apiKey,
+    dependencies.fetcher ?? globalThis.fetch,
+  )
+  if (!providerResponse) {
     return jsonResponse(
       {
         success: false,

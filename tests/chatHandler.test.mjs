@@ -239,7 +239,7 @@ test('sends policy context server-side and returns a validated model reply', asy
   assert.equal(response.status, 200)
   assert.equal(
     providerUrl,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
   )
   assert.equal(providerOptions.headers['x-goog-api-key'], apiKey)
 
@@ -545,4 +545,31 @@ test('separates damage reports from damage-policy and skin questions', async () 
   assert.equal(await actionFor('mera product toota hua aaya'), 'transfer_to_human')
   assert.equal(await actionFor('My skin cream arrived broken'), 'transfer_to_human')
   assert.equal(await actionFor('The cap came off in the box'), 'transfer_to_human')
+})
+
+test('tries the backup model when the first is busy, but not on a rejected key', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  const urls = []
+  const recovered = await handleChatRequest(makeRequest(validInput), {
+    apiKey: 'test-secret',
+    fetcher: async (url) => {
+      urls.push(url)
+      return urls.length === 1
+        ? new Response('{}', { status: 503 })
+        : makeProviderResponse(noActionReply)
+    },
+  })
+  assert.equal(recovered.status, 200)
+  assert.equal(urls.length, 2)
+  assert.notEqual(urls[0], urls[1])
+
+  let calls = 0
+  await handleChatRequest(makeRequest(validInput), {
+    apiKey: 'test-secret',
+    fetcher: async () => {
+      calls += 1
+      return new Response('{}', { status: 403 })
+    },
+  })
+  assert.equal(calls, 1)
 })
