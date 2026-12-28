@@ -78,7 +78,6 @@ const UNCOVERED_DETAIL_PATTERN =
   /\b(?:refund|money|paisa|paise|exchange|pick ?up|charges?|fees?|courier)\b|(?:रिफंड|रिफ़ंड|पैसा|पैसे|एक्सचेंज|पिकअप|चार्ज)/iu
 const AGREEMENT_START_PATTERN =
   /^(?:yes|sure|of course|absolutely|certainly|haan|ji haan|bilkul)\b|^(?:जी हाँ|जी हां|हाँ|हां|बिल्कुल)/iu
-const PERCENT_OFF_PATTERN = /\d+\s*(?:%|percent|प्रतिशत|फ़ीसदी)/iu
 const HANDOFF_DONE_PATTERN = /simulated connection|सिर्फ़ डेमो है|sirf demo hai/u
 const RECEIVED_ITEM_PATTERN =
   /\b(?:arrived?|received?|delivered|delivery|came|got|package|parcel|box|bottle|aaya|aayi|mila|mili)\b|(?:आया|आई|मिला|मिली|बोतल|पैकेज|पार्सल|डिब्बा)/iu
@@ -874,12 +873,13 @@ function enforceRules(modelReply: AgentReply, chatInput: ChatInput): AgentReply 
       answered: false,
     }
   }
-  if (
-    reply.intent === 'DISCOUNT' &&
-    settings.customInstructions === '' &&
-    PERCENT_OFF_PATTERN.test(reply.reply)
-  ) {
-    return { ...reply, reply: COVERED_REPLIES.DISCOUNT[reply.language] }
+  // With no offer from the manager there is only one true answer.
+  if (reply.intent === 'DISCOUNT' && settings.customInstructions === '') {
+    return {
+      ...reply,
+      reply: COVERED_REPLIES.DISCOUNT[reply.language],
+      answered: true,
+    }
   }
   return reply
 }

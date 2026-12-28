@@ -652,7 +652,7 @@ test('answers a discount question even when the model labels it unknown', async 
     const data = await dataFor(text)
     assert.equal(data.intent, 'DISCOUNT')
     assert.equal(data.action, null)
-    assert.equal(data.reply, 'There is no offer right now.')
+    assert.match(data.reply, /no offer I can share|कोई ऑफ़र नहीं है/)
   }
   const uncovered = await dataFor('Do you ship to Dubai?')
   assert.equal(uncovered.action.toolName, 'transfer_to_human')
