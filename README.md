@@ -66,4 +66,3 @@ The dashboard helps Aura's support manager see calls handled, the share resolved
 - The order tools run in the browser on demo data. A real shop would run them on the server.
 - The free Gemini tier has request limits and busy periods. A second model starts if the first fails or takes over 1.2 seconds, and the first usable answer wins. It is not tried when Google rejects the API key. If both fail, Aria asks the customer to repeat and the error is shown on screen.
 - The displayed response time starts when Chrome last heard the customer's words change and ends when the reply is ready to speak.
-- `DECISIONS.md` is not written yet.
